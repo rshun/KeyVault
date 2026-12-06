@@ -5,6 +5,7 @@ export type PasswordMode = 'derived' | 'custom';
 export interface ItemMeta {
   webName: string;
   webAddr: string;
+  aliasAddrs: string[];
   loginName: string;
   passwordLength: string;
   allowSpec: string;
@@ -107,6 +108,10 @@ export const kvApi = {
   listItems: (includeDeleted = false) =>
     invoke<VaultItemSummary[]>('list_vault_items', { includeDeleted }),
   parseRuleCode: (code: string) => invoke<KeyLenInfo>('parse_rule_code', { code }),
+  extractSeedHostname: (webAddr: string) =>
+    invoke<string>('extract_seed_hostname', { webAddr }),
+  addAliasToItem: (id: string, aliasAddr: string) =>
+    invoke<VaultItemSummary>('add_alias_to_item', { id, aliasAddr }),
   revealItemPassword: (id: string) => invoke<string>('reveal_item_password', { id }),
   copyItemPassword: (id: string) => invoke<number>('copy_item_password', { id }),
   copyPlainText: (text: string) => invoke<void>('copy_plain_text', { text }),

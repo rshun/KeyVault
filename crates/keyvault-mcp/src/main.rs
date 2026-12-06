@@ -292,6 +292,15 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
                 "item": updated
             }))
         }
+        "vault_add_alias" => {
+            let id = require_str(args, "id")?;
+            let alias_addr = require_str(args, "aliasAddr")?;
+            let updated = session.add_item_alias(id, alias_addr, "mcp")?;
+            Ok(json!({
+                "message": "已成功绑定关联别名网址（不影响原主网址的密码派生计算）",
+                "item": updated
+            }))
+        }
         "vault_rotate_password" => {
             let id = require_str(args, "id")?;
             let rotated = session.rotate_item_generation(id, "mcp")?;
@@ -359,6 +368,14 @@ fn parse_meta_from_args(args: &Value, base: Option<ItemMeta>) -> Result<ItemMeta
     }
     if let Some(v) = args.get("webAddr").and_then(Value::as_str) {
         meta.web_addr = v.to_string();
+    }
+    if let Some(arr) = args.get("aliasAddrs").and_then(Value::as_array) {
+        meta.alias_addrs = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
     }
     if let Some(v) = args.get("loginName").and_then(Value::as_str) {
         meta.login_name = v.to_string();
@@ -448,7 +465,8 @@ fn tool_definitions() -> Value {
                 "required": ["webName", "webAddr", "loginName"],
                 "properties": {
                     "webName": { "type": "string", "description": "网站或服务名称，例如 Evernote" },
-                    "webAddr": { "type": "string", "description": "网站地址或域名，例如 https://evernote.com/" },
+                    "webAddr": { "type": "string", "description": "主网址（作为 KeyMaster 密码派生的唯一基准地址，例如 192.168.19.3）" },
+                    "aliasAddrs": { "type": "array", "items": { "type": "string" }, "description": "可选：关联别名网址列表（例如 [\"openwrt.lan\"]），仅用于匹配检索与填充，不影响派生密码" },
                     "loginName": { "type": "string", "description": "登录账号或邮箱" },
                     "passwordLength": { "type": "string", "description": "KeyMaster 规则码，默认 811（8字母+1数字+1符号），也可用 1222 等" },
                     "allowSpec": { "type": "string", "description": "允许的特殊字符集，留空代表默认符号集" },
@@ -471,7 +489,8 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "id": { "type": "string", "description": "记录 UUID" },
                     "webName": { "type": "string" },
-                    "webAddr": { "type": "string" },
+                    "webAddr": { "type": "string", "description": "主派生基准网址（注意：修改此项会改变算法派生的密码；若仅需增加访问入口域名请使用 aliasAddrs 或 vault_add_alias）" },
+                    "aliasAddrs": { "type": "array", "items": { "type": "string" }, "description": "关联别名网址列表（不影响派生密码）" },
                     "loginName": { "type": "string" },
                     "passwordLength": { "type": "string" },
                     "allowSpec": { "type": "string" },
@@ -493,6 +512,19 @@ fn tool_definitions() -> Value {
                 "required": ["id"],
                 "properties": {
                     "id": { "type": "string", "description": "记录 UUID" },
+                    "vaultPath": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "vault_add_alias",
+            "description": "为已有站点追加一个关联别名网址（如将 openwrt.lan 绑定到存库主地址 192.168.19.3），支持多网址自动匹配填充且保持原派生密码不变。",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id", "aliasAddr"],
+                "properties": {
+                    "id": { "type": "string", "description": "记录 UUID" },
+                    "aliasAddr": { "type": "string", "description": "新增的关联域名或 URL，例如 openwrt.lan" },
                     "vaultPath": { "type": "string" }
                 }
             }

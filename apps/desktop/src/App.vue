@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue';
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import {
@@ -43,6 +43,8 @@ const unlockMasterPwd = ref('');
 const unlockError = ref('');
 
 const revealedPassword = ref<string | null>(null);
+const seedHostname = ref('');
+const quickAliasInput = ref('');
 const showEditModal = ref(false);
 const showSettingsModal = ref(false);
 const showVaultSwitcherModal = ref(false);
@@ -80,6 +82,7 @@ const editForm = reactive<{
   id: string | null;
   mode: PasswordMode;
   customPassword: string;
+  aliasText: string;
   alpha: number;
   digit: number;
   spec: number;
@@ -88,12 +91,14 @@ const editForm = reactive<{
   id: null,
   mode: 'derived',
   customPassword: '',
+  aliasText: '',
   alpha: 8,
   digit: 1,
   spec: 1,
   meta: {
     webName: '',
     webAddr: '',
+    aliasAddrs: [],
     loginName: '',
     passwordLength: '811',
     allowSpec: '',
@@ -106,7 +111,6 @@ const editForm = reactive<{
   },
 });
 
-// 设置表单
 const settingsForm = reactive({
   autoLockMinutes: 15,
   clipboardClearSeconds: 30,
@@ -122,23 +126,40 @@ function notify(msg: string, ms = 2800) {
   }, ms);
 }
 
+// 严格对齐原版 _splitKeyLen，保留 0（如 "080" 纯数字密码），绝不误改写为 8
 function parseRuleToParts(code: string): { alpha: number; digit: number; spec: number } {
-  const digits = (code || '').replace(/\D/g, '');
-  if (digits.length === 3) {
-    return {
-      alpha: Number(digits[0]) || 8,
-      digit: Number(digits[1]) || 0,
-      spec: Number(digits[2]) || 0,
-    };
+  const s = code || '';
+  const ch2num = (ch: string) => {
+    const n = parseInt(ch, 10);
+    return Number.isNaN(n) || n < 1 || n > 9 ? 0 : n;
+  };
+  let alpha = 8;
+  let digit = 1;
+  let spec = 1;
+  if (s.length === 3) {
+    alpha = ch2num(s[0]);
+    digit = ch2num(s[1]);
+    spec = ch2num(s[2]);
+  } else if (s.length === 4) {
+    alpha = ch2num(s[0]) * 10 + ch2num(s[1]);
+    digit = ch2num(s[2]);
+    spec = ch2num(s[3]);
+    if (alpha > 52) alpha = 8;
   }
-  if (digits.length === 4) {
-    return {
-      alpha: Number(digits.slice(0, 2)) || 10,
-      digit: Number(digits[2]) || 0,
-      spec: Number(digits[3]) || 0,
-    };
+  if (alpha === 0 && digit === 0) {
+    return { alpha: 8, digit: 1, spec: 1 };
   }
-  return { alpha: 8, digit: 1, spec: 1 };
+  if (alpha + digit + spec < 6) {
+    return { alpha: 8, digit: 1, spec: 1 };
+  }
+  return { alpha, digit, spec };
+}
+
+function formatPartsToRuleCode(alpha: number, digit: number, spec: number): string {
+  const a = Math.max(0, Math.min(52, Math.floor(alpha || 0)));
+  const d = Math.max(0, Math.min(9, Math.floor(digit || 0)));
+  const s = Math.max(0, Math.min(9, Math.floor(spec || 0)));
+  return `${a}${d}${s}`;
 }
 
 function applyBootstrap(boot: BootstrapPayload) {
@@ -175,9 +196,11 @@ const filteredItems = computed(() => {
     if (navFilter.value === 'derived' && it.mode !== 'derived') return false;
     if (navFilter.value === 'custom' && it.mode !== 'custom') return false;
     if (!q) return true;
+    const aliasMatched = (it.meta.aliasAddrs || []).some((a) => a.toLowerCase().includes(q));
     return (
       it.meta.webName.toLowerCase().includes(q) ||
       it.meta.webAddr.toLowerCase().includes(q) ||
+      aliasMatched ||
       it.meta.loginName.toLowerCase().includes(q) ||
       it.meta.memo.toLowerCase().includes(q) ||
       it.meta.category.toLowerCase().includes(q)
@@ -191,6 +214,22 @@ const selectedItem = computed(
 
 const selectedRuleParts = computed(() =>
   parseRuleToParts(selectedItem.value?.meta.passwordLength || '811')
+);
+
+watch(
+  () => selectedItem.value?.meta.webAddr,
+  async (addr) => {
+    if (addr) {
+      try {
+        seedHostname.value = await kvApi.extractSeedHostname(addr);
+      } catch {
+        seedHostname.value = addr;
+      }
+    } else {
+      seedHostname.value = '';
+    }
+  },
+  { immediate: true }
 );
 
 async function selectNav(filter: NavFilter) {
@@ -334,7 +373,7 @@ async function handleSwitchKnownVault(vaultId: string) {
   }
 }
 
-// --- 密码查看、复制、参数微调、轮换 ---
+// --- 密码查看、复制、别名管理、参数微调、轮换 ---
 async function toggleRevealPassword(item: VaultItemSummary) {
   if (revealedPassword.value !== null) {
     revealedPassword.value = null;
@@ -365,23 +404,59 @@ async function handleCopyLoginName(loginName: string) {
   notify(`已复制账号：${loginName}`);
 }
 
+async function handleQuickAddAlias(item: VaultItemSummary) {
+  const val = quickAliasInput.value.trim();
+  if (!val) return;
+  try {
+    const saved = await kvApi.addAliasToItem(item.id, val);
+    quickAliasInput.value = '';
+    await refreshVaultData();
+    selectedId.value = saved.id;
+    notify(`已添加关联别名「${val}」（不影响原密码计算）`);
+  } catch (err) {
+    notify(String(err));
+  }
+}
+
+async function handleRemoveAlias(item: VaultItemSummary, aliasToRemove: string) {
+  const nextAliases = (item.meta.aliasAddrs || []).filter((a) => a !== aliasToRemove);
+  const nextMeta: ItemMeta = { ...item.meta, aliasAddrs: nextAliases };
+  try {
+    if (item.mode === 'derived') {
+      await kvApi.saveDerivedItem(item.id, nextMeta);
+    } else {
+      await kvApi.saveCustomItem(item.id, nextMeta);
+    }
+    await refreshVaultData();
+    notify(`已移除关联别名「${aliasToRemove}」`);
+  } catch (err) {
+    notify(String(err));
+  }
+}
+
 async function adjustSelectedRule(part: 'alpha' | 'digit' | 'spec', delta: number) {
   const cur = selectedItem.value;
   if (!cur || cur.mode !== 'derived') return;
   const p = { ...selectedRuleParts.value };
-  if (part === 'alpha') p.alpha = Math.min(32, Math.max(4, p.alpha + delta));
+  if (part === 'alpha') p.alpha = Math.min(52, Math.max(0, p.alpha + delta));
   if (part === 'digit') p.digit = Math.min(9, Math.max(0, p.digit + delta));
   if (part === 'spec') p.spec = Math.min(9, Math.max(0, p.spec + delta));
 
+  if (p.alpha + p.digit + p.spec < 6 || (p.alpha === 0 && p.digit === 0)) {
+    notify('密码总长度不能少于 6 位，且字母与数字不能同时为 0');
+    return;
+  }
+
   const nextMeta: ItemMeta = {
     ...cur.meta,
-    passwordLength: `${p.alpha}${p.digit}${p.spec}`,
+    passwordLength: formatPartsToRuleCode(p.alpha, p.digit, p.spec),
   };
   try {
     const saved = await kvApi.saveDerivedItem(cur.id, nextMeta);
+    const wasRevealed = revealedPassword.value !== null;
     await refreshVaultData();
     selectedId.value = saved.id;
-    if (revealedPassword.value !== null) {
+    if (wasRevealed) {
       revealedPassword.value = await kvApi.revealItemPassword(saved.id);
     }
   } catch (err) {
@@ -392,18 +467,18 @@ async function adjustSelectedRule(part: 'alpha' | 'digit' | 'spec', delta: numbe
 async function updateSelectedRawCode(code: string) {
   const cur = selectedItem.value;
   if (!cur || cur.mode !== 'derived') return;
-  const clean = code.replace(/\D/g, '');
-  if (clean.length !== 3 && clean.length !== 4) {
-    notify('快捷规则码需为 3 位（如 811）或 4 位（如 1222）数字');
-    return;
-  }
+  const clean = code.trim();
   try {
+    const wasRevealed = revealedPassword.value !== null;
     const saved = await kvApi.saveDerivedItem(cur.id, {
       ...cur.meta,
-      passwordLength: clean,
+      passwordLength: clean || '811',
     });
     await refreshVaultData();
     selectedId.value = saved.id;
+    if (wasRevealed) {
+      revealedPassword.value = await kvApi.revealItemPassword(saved.id);
+    }
   } catch (err) {
     notify(String(err));
   }
@@ -472,12 +547,14 @@ function openCreateItemModal() {
   editForm.id = null;
   editForm.mode = 'derived';
   editForm.customPassword = '';
+  editForm.aliasText = '';
   editForm.alpha = 8;
   editForm.digit = 1;
   editForm.spec = 1;
   editForm.meta = {
     webName: '',
     webAddr: '',
+    aliasAddrs: [],
     loginName: '',
     passwordLength: '811',
     allowSpec: '',
@@ -496,18 +573,38 @@ function openEditItemModal(item: VaultItemSummary) {
   editForm.id = item.id;
   editForm.mode = item.mode;
   editForm.customPassword = '';
+  editForm.aliasText = (item.meta.aliasAddrs || []).join(', ');
   editForm.alpha = parts.alpha;
   editForm.digit = parts.digit;
   editForm.spec = parts.spec;
-  editForm.meta = { ...item.meta };
+  editForm.meta = {
+    ...item.meta,
+    aliasAddrs: [...(item.meta.aliasAddrs || [])],
+  };
   showEditModal.value = true;
 }
 
-function syncEditRuleFromParts() {
-  editForm.meta.passwordLength = `${editForm.alpha}${editForm.digit}${editForm.spec}`;
+function onEditPartsChange() {
+  editForm.meta.passwordLength = formatPartsToRuleCode(
+    editForm.alpha,
+    editForm.digit,
+    editForm.spec
+  );
+}
+
+function onEditRawCodeChange() {
+  const p = parseRuleToParts(editForm.meta.passwordLength);
+  editForm.alpha = p.alpha;
+  editForm.digit = p.digit;
+  editForm.spec = p.spec;
 }
 
 async function submitSaveItem() {
+  editForm.meta.aliasAddrs = editForm.aliasText
+    .split(/[\n,]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
   try {
     let saved: VaultItemSummary;
     if (editForm.mode === 'derived') {
@@ -638,7 +735,6 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <!-- 全局 Toast -->
   <div v-if="toastText" class="kv-toast">{{ toastText }}</div>
 
   <!-- 1. 首次使用 / 绑定或旧库迁移向导 -->
@@ -692,7 +788,6 @@ onUnmounted(() => {
         </button>
       </div>
 
-      <!-- 创建新库 -->
       <form
         v-if="onboardTab === 'create'"
         style="display: flex; flex-direction: column; gap: 12px"
@@ -745,7 +840,6 @@ onUnmounted(() => {
         </button>
       </form>
 
-      <!-- 绑定云盘已有新库 -->
       <form
         v-else-if="onboardTab === 'bind'"
         style="display: flex; flex-direction: column; gap: 12px"
@@ -775,7 +869,6 @@ onUnmounted(() => {
         </button>
       </form>
 
-      <!-- 平滑迁移旧版 v1 数据库 -->
       <form
         v-else
         style="display: flex; flex-direction: column; gap: 11px"
@@ -955,7 +1048,6 @@ onUnmounted(() => {
     </header>
 
     <div class="kv-workspace">
-      <!-- 左侧导航栏 -->
       <aside class="kv-sidebar">
         <div>
           <div class="kv-nav-group-title">密码分类视图</div>
@@ -1041,9 +1133,9 @@ onUnmounted(() => {
       <!-- 历史变更回滚专页 -->
       <div v-if="navFilter === 'history'" class="kv-table-main">
         <div style="padding: 14px 18px; border-bottom: 1px solid var(--border)">
-          <h3 style="font-size: 15px; font-weight: 700">历史变更快照（含桌面端与 MCP 修改记录）</h3>
+          <h3 style="font-size: 15px; font-weight: 700">历史变更快照（含桌面端、扩展与 MCP 修改记录）</h3>
           <p style="font-size: 12px; color: var(--muted); margin-top: 2px">
-            每次修改规则、轮换代数或删除记录前均会自动备份快照，可随时一键回滚恢复。
+            每次修改规则、添加别名、轮换代数或删除记录前均会自动备份快照，可随时一键回滚恢复。
           </p>
         </div>
         <div class="kv-table-scroll">
@@ -1086,7 +1178,7 @@ onUnmounted(() => {
               v-model="searchQuery"
               class="kv-input"
               type="search"
-              placeholder="搜索网站名称、域名、账号或备注..."
+              placeholder="搜索网站名、主网址、别名(如 openwrt.lan)..."
             />
           </div>
           <div class="kv-list-scroll">
@@ -1104,12 +1196,15 @@ onUnmounted(() => {
                       white-space: nowrap;
                       overflow: hidden;
                       text-overflow: ellipsis;
-                      max-width: 180px;
+                      max-width: 175px;
                     "
                   >
                     {{ it.meta.webName }}
                   </span>
                   <span v-if="it.meta.favorite">⭐</span>
+                  <span v-if="it.meta.aliasAddrs?.length" class="kv-badge">
+                    +{{ it.meta.aliasAddrs.length }}别名
+                  </span>
                 </div>
                 <div
                   class="kv-mono"
@@ -1149,7 +1244,7 @@ onUnmounted(() => {
         </div>
 
         <div class="kv-detail-col">
-          <div v-if="selectedItem" style="display: flex; flex-direction: column; gap: 18px">
+          <div v-if="selectedItem" style="display: flex; flex-direction: column; gap: 16px">
             <div
               style="
                 display: flex;
@@ -1161,7 +1256,7 @@ onUnmounted(() => {
               "
             >
               <div>
-                <div style="display: flex; align-items: center; gap: 8px">
+                <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
                   <h2 style="font-size: 18px; font-weight: 700">{{ selectedItem.meta.webName }}</h2>
                   <span class="kv-badge">
                     {{
@@ -1171,17 +1266,20 @@ onUnmounted(() => {
                     }}
                   </span>
                 </div>
-                <a
-                  href="#"
-                  class="kv-mono"
-                  style="color: var(--primary); font-size: 12px; display: inline-block; margin-top: 4px"
-                  @click.prevent="kvApi.openExternalUrl(selectedItem.meta.webAddr)"
-                >
-                  {{ selectedItem.meta.webAddr }} ↗
-                </a>
+                <div style="margin-top: 5px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+                  <span style="font-size: 11px; color: var(--muted)">主网址(派生基准):</span>
+                  <a
+                    href="#"
+                    class="kv-mono"
+                    style="color: var(--primary); font-size: 12px"
+                    @click.prevent="kvApi.openExternalUrl(selectedItem.meta.webAddr)"
+                  >
+                    {{ selectedItem.meta.webAddr }} ↗
+                  </a>
+                </div>
               </div>
 
-              <div style="display: flex; gap: 6px">
+              <div style="display: flex; gap: 6px; flex-shrink: 0">
                 <template v-if="!selectedItem.isDeleted">
                   <button class="kv-btn" @click="toggleFavorite(selectedItem)">
                     {{ selectedItem.meta.favorite ? '★ 已星标' : '☆ 星标' }}
@@ -1197,6 +1295,65 @@ onUnmounted(() => {
                   </button>
                 </template>
               </div>
+            </div>
+
+            <!-- 多网址 / 关联别名管理栏（解决 openwrt.lan 与 192.168.19.3 同密码问题） -->
+            <div
+              v-if="!selectedItem.isDeleted"
+              style="
+                padding: 11px 14px;
+                border-radius: 11px;
+                background: var(--bg);
+                border: 1px solid var(--border);
+                display: flex;
+                flex-direction: column;
+                gap: 8px;
+              "
+            >
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px">
+                <span style="font-size: 12px; font-weight: 600">
+                  🔗 关联别名网址（多网址共用上方主网址密码，例如 openwrt.lan）
+                </span>
+              </div>
+              <div
+                v-if="selectedItem.meta.aliasAddrs?.length"
+                style="display: flex; flex-wrap: wrap; gap: 6px"
+              >
+                <span
+                  v-for="alias in selectedItem.meta.aliasAddrs"
+                  :key="alias"
+                  class="kv-badge kv-mono"
+                  style="padding: 4px 8px; gap: 6px; background: var(--card)"
+                >
+                  <a
+                    href="#"
+                    style="color: var(--primary); text-decoration: none"
+                    @click.prevent="kvApi.openExternalUrl(alias)"
+                  >
+                    {{ alias }} ↗
+                  </a>
+                  <button
+                    type="button"
+                    style="border: none; background: transparent; cursor: pointer; color: var(--muted)"
+                    title="移除此别名"
+                    @click="handleRemoveAlias(selectedItem, alias)"
+                  >
+                    ×
+                  </button>
+                </span>
+              </div>
+              <form
+                style="display: flex; gap: 8px"
+                @submit.prevent="handleQuickAddAlias(selectedItem)"
+              >
+                <input
+                  v-model="quickAliasInput"
+                  class="kv-input kv-mono"
+                  style="padding: 5px 9px; font-size: 12px; background: var(--card)"
+                  placeholder="添加同账号关联域名或 IP（如 openwrt.lan），回车即可绑定..."
+                />
+                <button type="submit" class="kv-btn" style="flex-shrink: 0">+ 绑定别名</button>
+              </form>
             </div>
 
             <!-- 账号与密码复制卡片 -->
@@ -1241,7 +1398,7 @@ onUnmounted(() => {
                   <div style="font-size: 11px; color: var(--muted)">
                     {{
                       selectedItem.mode === 'derived'
-                        ? `实时派生密码（第 ${selectedItem.meta.updateTime} 代）`
+                        ? `实时派生密码（共 ${selectedRuleParts.alpha + selectedRuleParts.digit + selectedRuleParts.spec} 位 · 第 ${selectedItem.meta.updateTime} 代）`
                         : '主密码解密后的固定密码'
                     }}
                   </div>
@@ -1263,7 +1420,7 @@ onUnmounted(() => {
               </div>
             </div>
 
-            <!-- KeyMaster 专属规则可视化调节面板 -->
+            <!-- KeyMaster 专属规则可视化调节面板 + 派生种子透视 -->
             <div
               v-if="selectedItem.mode === 'derived' && !selectedItem.isDeleted"
               style="
@@ -1282,7 +1439,7 @@ onUnmounted(() => {
                   <input
                     :value="selectedItem.meta.passwordLength"
                     class="kv-input kv-mono"
-                    style="width: 72px; padding: 4px 8px; text-align: center"
+                    style="width: 76px; padding: 4px 8px; text-align: center"
                     @change="
                       updateSelectedRawCode(($event.target as HTMLInputElement).value)
                     "
@@ -1382,9 +1539,21 @@ onUnmounted(() => {
                   密钥类型: <span class="kv-mono">{{ selectedItem.meta.keyType || '无' }}</span>
                 </div>
               </div>
+
+              <div
+                class="kv-mono"
+                style="
+                  font-size: 11px;
+                  color: var(--muted);
+                  padding: 7px 10px;
+                  border-radius: 7px;
+                  background: var(--bg);
+                "
+              >
+                派生计算核对：提取主机名="{{ seedHostname }}" | 登录名="{{ selectedItem.meta.loginName }}" | 规则="{{ selectedItem.meta.passwordLength }}" | 符号集="{{ selectedItem.meta.allowSpec }}" | 类型="{{ selectedItem.meta.keyType }}" | 代数={{ selectedItem.meta.updateTime }}
+              </div>
             </div>
 
-            <!-- 备注 -->
             <div>
               <div style="font-size: 12px; color: var(--muted); margin-bottom: 6px">备注 (Memo)</div>
               <div
@@ -1422,9 +1591,9 @@ onUnmounted(() => {
           <input
             v-model="searchQuery"
             class="kv-input"
-            style="max-width: 320px"
+            style="max-width: 340px"
             type="search"
-            placeholder="快速筛选网站名称、域名或账号..."
+            placeholder="快速筛选网站名称、主网址、关联别名或账号..."
           />
           <span style="font-size: 12px; color: var(--muted)">
             共 {{ filteredItems.length }} 条记录 · 点击密码列直接复制
@@ -1435,7 +1604,7 @@ onUnmounted(() => {
             <thead>
               <tr>
                 <th>网站名称</th>
-                <th>网址</th>
+                <th>主网址 & 别名</th>
                 <th>登录名</th>
                 <th>密码 (点击复制)</th>
                 <th>模式 / 规则</th>
@@ -1456,7 +1625,12 @@ onUnmounted(() => {
                 <td style="font-weight: 600">
                   {{ it.meta.webName }} <span v-if="it.meta.favorite">⭐</span>
                 </td>
-                <td class="kv-mono" style="color: var(--muted)">{{ it.meta.webAddr }}</td>
+                <td class="kv-mono" style="color: var(--muted)">
+                  {{ it.meta.webAddr }}
+                  <span v-if="it.meta.aliasAddrs?.length" class="kv-badge" style="margin-left: 4px">
+                    +{{ it.meta.aliasAddrs.join(', ') }}
+                  </span>
+                </td>
                 <td class="kv-mono">{{ it.meta.loginName }}</td>
                 <td
                   class="kv-mono"
@@ -1495,7 +1669,7 @@ onUnmounted(() => {
 
   <!-- 新建 / 编辑记录弹窗 -->
   <div v-if="showEditModal" class="kv-overlay" @click.self="showEditModal = false">
-    <div class="kv-card-modal" style="max-width: 540px">
+    <div class="kv-card-modal" style="max-width: 560px">
       <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px">
         <h3 style="font-size: 16px; font-weight: 700">
           {{ editForm.id ? '编辑记录' : '新建密码记录' }}
@@ -1525,15 +1699,27 @@ onUnmounted(() => {
             <input v-model="editForm.meta.webName" class="kv-input" style="margin-top: 4px" required />
           </div>
           <div>
-            <label style="font-size: 12px; color: var(--muted)">网址 / 域名 *</label>
+            <label style="font-size: 12px; color: var(--muted)">主网址（参与密码计算）*</label>
             <input
               v-model="editForm.meta.webAddr"
-              class="kv-input"
+              class="kv-input kv-mono"
               style="margin-top: 4px"
-              placeholder="https://evernote.com/"
+              placeholder="如 192.168.19.3 或 https://evernote.com/"
               required
             />
           </div>
+        </div>
+
+        <div>
+          <label style="font-size: 12px; color: var(--muted)">
+            关联别名网址（可选，逗号分隔，如 openwrt.lan — 仅用于匹配填充，不改变密码计算）
+          </label>
+          <input
+            v-model="editForm.aliasText"
+            class="kv-input kv-mono"
+            style="margin-top: 4px"
+            placeholder="例如 openwrt.lan, router.home.arpa"
+          />
         </div>
 
         <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px">
@@ -1541,7 +1727,7 @@ onUnmounted(() => {
             <label style="font-size: 12px; color: var(--muted)">登录名 / 邮箱 *</label>
             <input
               v-model="editForm.meta.loginName"
-              class="kv-input"
+              class="kv-input kv-mono"
               style="margin-top: 4px"
               required
             />
@@ -1553,17 +1739,27 @@ onUnmounted(() => {
         </div>
 
         <template v-if="editForm.mode === 'derived'">
-          <div style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px">
+          <div style="display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px">
+            <div>
+              <label style="font-size: 12px; color: var(--muted)">快捷规则码</label>
+              <input
+                v-model="editForm.meta.passwordLength"
+                class="kv-input kv-mono"
+                style="margin-top: 4px"
+                placeholder="811"
+                @change="onEditRawCodeChange"
+              />
+            </div>
             <div>
               <label style="font-size: 12px; color: var(--muted)">字母位数</label>
               <input
                 v-model.number="editForm.alpha"
                 type="number"
-                min="4"
-                max="32"
+                min="0"
+                max="52"
                 class="kv-input"
                 style="margin-top: 4px"
-                @input="syncEditRuleFromParts"
+                @change="onEditPartsChange"
               />
             </div>
             <div>
@@ -1575,7 +1771,7 @@ onUnmounted(() => {
                 max="9"
                 class="kv-input"
                 style="margin-top: 4px"
-                @input="syncEditRuleFromParts"
+                @change="onEditPartsChange"
               />
             </div>
             <div>
@@ -1587,7 +1783,7 @@ onUnmounted(() => {
                 max="9"
                 class="kv-input"
                 style="margin-top: 4px"
-                @input="syncEditRuleFromParts"
+                @change="onEditPartsChange"
               />
             </div>
             <div>
@@ -1603,12 +1799,18 @@ onUnmounted(() => {
           </div>
           <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px">
             <div>
-              <label style="font-size: 12px; color: var(--muted)">限定特殊字符集 (留空为默认)</label>
+              <div style="display: flex; justify-content: space-between; font-size: 12px; color: var(--muted)">
+                <span>限定特殊字符集</span>
+                <span style="display: flex; gap: 6px">
+                  <a href="#" style="color: var(--primary)" @click.prevent="editForm.meta.allowSpec = ''">默认全集</a>
+                  <a href="#" style="color: var(--primary)" @click.prevent="editForm.meta.allowSpec = 'Y'" title="旧版 v1 点击添加记录时默认填入 Y">旧版Y</a>
+                </span>
+              </div>
               <input
                 v-model="editForm.meta.allowSpec"
                 class="kv-input kv-mono"
                 style="margin-top: 4px"
-                placeholder="例如 !@#$%"
+                placeholder="留空为标准符号集；若旧版新建行对不上可点右上“旧版Y”"
               />
             </div>
             <div>

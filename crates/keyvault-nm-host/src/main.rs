@@ -234,6 +234,47 @@ fn handle_action(state: &mut HostState, action: &str, payload: &Value) -> Result
                 "password": &*pwd
             }))
         }
+        "bind_alias_and_fill" => {
+            let id = payload
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| KeyVaultError::InvalidInput("缺少条目 id".to_string()))?;
+            let alias_url = payload
+                .get("aliasUrl")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| KeyVaultError::InvalidInput("缺少要绑定的当前网页地址".to_string()))?;
+            let inline_master = payload
+                .get("masterPassword")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|s| Zeroizing::new(s.to_string()));
+
+            let auto_lock_zero = state.config.auto_lock_minutes == 0;
+            let sess = state.ensure_vault_loaded()?;
+            if !sess.is_master_unlocked() {
+                if let Some(mp) = inline_master {
+                    sess.unlock_master(&mp)?;
+                } else {
+                    return Err(KeyVaultError::VaultLocked);
+                }
+            }
+
+            let updated = sess.add_item_alias(id, alias_url, "browser_ext")?;
+            let pwd = sess.resolve_item_password(id)?;
+            if auto_lock_zero {
+                sess.lock_master();
+            }
+
+            Ok(json!({
+                "id": updated.id,
+                "webName": updated.meta.web_name,
+                "aliasAddrs": updated.meta.alias_addrs,
+                "loginName": updated.meta.login_name,
+                "password": &*pwd
+            }))
+        }
         "create_and_fill" => {
             let inline_master = payload
                 .get("masterPassword")
@@ -251,6 +292,18 @@ fn handle_action(state: &mut HostState, action: &str, payload: &Value) -> Result
                 }
             }
 
+            let alias_addrs: Vec<String> = payload
+                .get("aliasAddrs")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+
             let meta = ItemMeta {
                 web_name: payload
                     .get("webName")
@@ -262,6 +315,7 @@ fn handle_action(state: &mut HostState, action: &str, payload: &Value) -> Result
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string(),
+                alias_addrs,
                 login_name: payload
                     .get("loginName")
                     .and_then(Value::as_str)

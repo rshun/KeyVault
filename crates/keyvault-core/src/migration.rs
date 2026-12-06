@@ -1,6 +1,6 @@
 use crate::crypto::decrypt_legacy_cryptojs_aes;
 use crate::error::{KeyVaultError, Result};
-use crate::models::ItemMeta;
+use crate::models::{parse_js_int_or_one, ItemMeta};
 use crate::vault::VaultSession;
 use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -111,15 +111,16 @@ pub fn migrate_legacy_vault_db(
         ) = r?;
 
         let update_str = decrypt_legacy_cryptojs_aes(&update_time_enc, legacy_config_password)?;
-        let update_time = update_str.trim().parse::<u32>().unwrap_or(1).max(1);
+        let update_time = parse_js_int_or_one(&update_str);
 
         let meta = ItemMeta {
             web_name: decrypt_legacy_cryptojs_aes(&web_name, legacy_config_password)?,
             web_addr: decrypt_legacy_cryptojs_aes(&web_addr, legacy_config_password)?,
+            alias_addrs: Vec::new(),
             login_name: decrypt_legacy_cryptojs_aes(&login_name, legacy_config_password)?,
             password_length: {
                 let s = decrypt_legacy_cryptojs_aes(&pwd_len, legacy_config_password)?;
-                if s.trim().is_empty() {
+                if s.is_empty() {
                     "811".to_string()
                 } else {
                     s
