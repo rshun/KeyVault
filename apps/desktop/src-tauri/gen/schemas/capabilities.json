@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"Default capabilities for KeyVault 2.0 main window","local":true,"windows":["main"],"permissions":["core:default","dialog:default","clipboard-manager:default","shell:allow-open"]}}

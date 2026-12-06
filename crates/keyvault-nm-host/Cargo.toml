@@ -1,0 +1,11 @@
+[package]
+name = "keyvault-nm-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+keyvault-core = { path = "../keyvault-core" }
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true

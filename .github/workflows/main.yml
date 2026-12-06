@@ -1,13 +1,17 @@
-name: Build Portable Application
+name: Build and Release KeyVault 2.0
 
 on:
   push:
     tags:
-      - 'v*'  # 只在推送 v1.0、v1.1.2 等 tag 时触发
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build-windows:
-    name: Build Windows Portable (x64)
+    name: Build Windows (x64)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -18,21 +22,43 @@ jobs:
         with:
           node-version: 20
 
-      - name: Install dependencies
+      - name: Set up Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install desktop frontend dependencies
+        run: npm ci --prefix apps/desktop
+
+      - name: Run workspace unit & integration tests
+        run: cargo test --workspace
+
+      - name: Build Tauri desktop app (NSIS & MSI)
+        working-directory: apps/desktop
+        run: npx tauri build --bundles nsis,msi
+
+      - name: Build standalone MCP server & Native Messaging host
+        run: cargo build --release -p keyvault-mcp -p keyvault-nm-host
+
+      - name: Assemble Windows portable & installer bundle
+        shell: pwsh
         run: |
-          npm ci
-          npm ci --prefix frontend
-        shell: bash
+          New-Item -ItemType Directory -Force -Path release-stage/KeyVault-windows-x64 | Out-Null
+          Copy-Item target/release/keyvault-desktop.exe release-stage/KeyVault-windows-x64/
+          Copy-Item target/release/keyvault-mcp.exe release-stage/KeyVault-windows-x64/
+          Copy-Item target/release/keyvault-nm-host.exe release-stage/KeyVault-windows-x64/
+          Copy-Item -Recurse apps/browser-ext release-stage/KeyVault-windows-x64/browser-ext
+          Copy-Item README.md release-stage/KeyVault-windows-x64/
+          New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
+          Compress-Archive -Path release-stage/KeyVault-windows-x64/* -DestinationPath release-artifacts/KeyVault-v2-windows-x64-portable.zip
+          Get-ChildItem -Path target/release/bundle -Recurse -Include *.exe, *.msi | Copy-Item -Destination release-artifacts/
 
-      - name: Build and package Windows application
-        run: npm run package -- --win --x64
-
-      - name: Upload Windows build to GitHub Release
-        uses: softprops/action-gh-release@v1
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
         with:
-          files: dist/*.zip
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          name: KeyVault-windows-x64
+          path: release-artifacts/*
 
   build-macos:
     name: Build macOS (ARM64)
@@ -46,22 +72,125 @@ jobs:
         with:
           node-version: 20
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
+      - name: Set up Rust stable
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Install dependencies
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install desktop frontend dependencies
+        run: npm ci --prefix apps/desktop
+
+      - name: Run workspace unit & integration tests
+        run: cargo test --workspace
+
+      - name: Build Tauri desktop app (DMG & App)
+        working-directory: apps/desktop
+        run: npx tauri build --bundles dmg,app
+
+      - name: Build standalone MCP server & Native Messaging host
+        run: cargo build --release -p keyvault-mcp -p keyvault-nm-host
+
+      - name: Assemble macOS release bundle
         run: |
-          npm ci
-          npm ci --prefix frontend
+          mkdir -p release-stage/KeyVault-macos-arm64 release-artifacts
+          cp -R target/release/bundle/macos/*.app release-stage/KeyVault-macos-arm64/
+          cp target/release/keyvault-mcp release-stage/KeyVault-macos-arm64/
+          cp target/release/keyvault-nm-host release-stage/KeyVault-macos-arm64/
+          cp -R apps/browser-ext release-stage/KeyVault-macos-arm64/browser-ext
+          cp README.md release-stage/KeyVault-macos-arm64/
+          tar -czf release-artifacts/KeyVault-v2-macos-arm64-suite.tar.gz -C release-stage KeyVault-macos-arm64
+          find target/release/bundle/dmg -name "*.dmg" -exec cp {} release-artifacts/ \;
 
-      - name: Build and package macOS application
-        run: npm run package -- --mac --arm64
-
-      - name: Upload macOS build to GitHub Release
-        uses: softprops/action-gh-release@v1
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
         with:
-          files: dist/*.dmg
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          name: KeyVault-macos-arm64
+          path: release-artifacts/*
+
+  build-linux:
+    name: Build Linux (x86_64)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            patchelf \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libdbus-1-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            pkg-config
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Set up Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install desktop frontend dependencies
+        run: npm ci --prefix apps/desktop
+
+      - name: Run workspace unit & integration tests
+        run: cargo test --workspace
+
+      - name: Build Tauri desktop app (DEB)
+        working-directory: apps/desktop
+        run: npx tauri build --bundles deb
+
+      - name: Build standalone MCP server & Native Messaging host
+        run: cargo build --release -p keyvault-mcp -p keyvault-nm-host
+
+      - name: Assemble Linux portable & DEB bundle
+        run: |
+          mkdir -p release-stage/KeyVault-linux-x64 release-artifacts
+          cp target/release/keyvault-desktop release-stage/KeyVault-linux-x64/
+          cp target/release/keyvault-mcp release-stage/KeyVault-linux-x64/
+          cp target/release/keyvault-nm-host release-stage/KeyVault-linux-x64/
+          cp -R apps/browser-ext release-stage/KeyVault-linux-x64/browser-ext
+          cp README.md release-stage/KeyVault-linux-x64/
+          tar -czf release-artifacts/KeyVault-v2-linux-x64-portable.tar.gz -C release-stage KeyVault-linux-x64
+          find target/release/bundle/deb -name "*.deb" -exec cp {} release-artifacts/ \;
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: KeyVault-linux-x64
+          path: release-artifacts/*
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-macos, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-release
+          merge-multiple: true
+
+      - name: Create GitHub Release and upload assets
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist-release/*

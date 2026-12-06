@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>KeyVault 2.0</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header class="kv-header">
+    <div class="kv-brand">
+      <span class="kv-logo">KV</span>
+      <div>
+        <div class="kv-title">KeyVault 助手</div>
+        <div id="vault-subtitle" class="kv-subtitle">连接本机核心中...</div>
+      </div>
+    </div>
+    <div class="kv-tabs">
+      <button id="tab-fill" class="kv-tab active" type="button">匹配填充</button>
+      <button id="tab-create" class="kv-tab" type="button">+ 新建此站</button>
+    </div>
+  </header>
+
+  <div id="alert-box" class="kv-alert hidden"></div>
+
+  <!-- 会话锁定状态 / 当场主密码输入框 -->
+  <section id="unlock-bar" class="kv-unlock-bar hidden">
+    <div class="kv-unlock-label">
+      <span>🔒 主密码尚未解锁（输入后可当场计算填充）</span>
+    </div>
+    <div class="kv-unlock-row">
+      <input id="master-pwd-input" type="password" placeholder="输入主密码 (Master Password)..." autocomplete="off" />
+      <button id="btn-unlock-only" type="button" class="kv-btn kv-btn-secondary">解锁</button>
+    </div>
+  </section>
+
+  <section id="unlocked-bar" class="kv-unlocked-bar hidden">
+    <span id="unlocked-status-text">🟢 会话已解锁</span>
+    <button id="btn-lock" type="button" class="kv-link-btn">立即锁定</button>
+  </section>
+
+  <!-- 视图 1：搜索与匹配填充 -->
+  <main id="pane-fill" class="kv-pane">
+    <div class="kv-search-wrap">
+      <input id="search-input" type="search" placeholder="搜索其他网站名称、域名或账号..." autocomplete="off" />
+    </div>
+    <div id="match-hint" class="kv-hint"></div>
+    <div id="item-list" class="kv-list"></div>
+  </main>
+
+  <!-- 视图 2：一键新建当前网站记录并生成填充 -->
+  <main id="pane-create" class="kv-pane hidden">
+    <form id="create-form" class="kv-form">
+      <label class="kv-field">
+        <span>网站名称</span>
+        <input id="new-web-name" type="text" required />
+      </label>
+      <label class="kv-field">
+        <span>网站地址</span>
+        <input id="new-web-addr" type="text" required />
+      </label>
+      <label class="kv-field">
+        <span>注册/登录账号</span>
+        <input id="new-login-name" type="text" placeholder="输入用户名或邮箱" required />
+      </label>
+      <div class="kv-grid-2">
+        <label class="kv-field">
+          <span>KeyMaster 规则码</span>
+          <input id="new-pwd-len" type="text" value="811" placeholder="如 811 / 1222" />
+        </label>
+        <label class="kv-field">
+          <span>限定符号集 (可选)</span>
+          <input id="new-allow-spec" type="text" placeholder="留空使用默认符号" />
+        </label>
+      </div>
+      <label class="kv-field">
+        <span>备注 (可选)</span>
+        <input id="new-memo" type="text" placeholder="备注信息" />
+      </label>
+      <button type="submit" class="kv-btn kv-btn-primary kv-w-full">
+        ⚡ 保存至云盘库并生成密码填入网页
+      </button>
+    </form>
+  </main>
+
+  <script type="module" src="popup.js"></script>
+</body>
+</html>
