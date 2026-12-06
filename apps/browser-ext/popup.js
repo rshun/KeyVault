@@ -1,4 +1,8 @@
-import { detectVisiblePasswordInput, fillCredentialsIntoPage } from './content.js';
+import {
+  detectPageInputState,
+  fillCredentialsIntoPage,
+  fillTotpIntoPage,
+} from './content.js';
 
 let activeTab = null;
 let isUnlocked = false;
@@ -106,18 +110,22 @@ function canScriptActiveTab() {
   return Boolean(activeTab?.id && activeTab?.url && /^(https?|file):/i.test(activeTab.url));
 }
 
-async function pageHasVisiblePasswordInput() {
+async function getPageInputState() {
   if (!canScriptActiveTab()) {
-    return false;
+    return { hasPasswordInput: false, hasTotpInput: false };
   }
   try {
     const results = await chrome.scripting.executeScript({
       target: { tabId: activeTab.id },
-      func: detectVisiblePasswordInput,
+      func: detectPageInputState,
     });
-    return Boolean(results?.[0]?.result?.hasPasswordInput);
+    const state = results?.[0]?.result;
+    return {
+      hasPasswordInput: Boolean(state?.hasPasswordInput),
+      hasTotpInput: Boolean(state?.hasTotpInput),
+    };
   } catch (_) {
-    return false;
+    return { hasPasswordInput: false, hasTotpInput: false };
   }
 }
 
@@ -153,9 +161,20 @@ async function refreshMatches({ tryAutoFill = false } = {}) {
     const info = document.createElement('div');
     info.className = 'kv-item-info';
 
+    const titleRow = document.createElement('div');
+    titleRow.className = 'kv-item-title-row';
+
     const title = document.createElement('div');
     title.className = 'kv-item-name';
     title.textContent = item.meta.webName;
+    titleRow.appendChild(title);
+
+    if (item.hasTotp) {
+      const badge2fa = document.createElement('span');
+      badge2fa.className = 'kv-badge-2fa';
+      badge2fa.textContent = '2FA';
+      titleRow.appendChild(badge2fa);
+    }
 
     const sub = document.createElement('div');
     sub.className = 'kv-item-sub';
@@ -167,11 +186,21 @@ async function refreshMatches({ tryAutoFill = false } = {}) {
     const aliasHint = aliasCount > 0 ? ` (+${aliasCount}别名)` : '';
     sub.textContent = `${item.meta.loginName} · ${item.meta.webAddr}${aliasHint} · ${modeTag}`;
 
-    info.appendChild(title);
+    info.appendChild(titleRow);
     info.appendChild(sub);
 
     const actions = document.createElement('div');
     actions.className = 'kv-item-actions';
+
+    if (item.hasTotp) {
+      const totpBtn = document.createElement('button');
+      totpBtn.type = 'button';
+      totpBtn.className = 'kv-btn kv-btn-secondary';
+      totpBtn.title = '计算并复制当前 2FA 验证码';
+      totpBtn.textContent = '2FA';
+      totpBtn.addEventListener('click', () => handleCopyTotp(item.id));
+      actions.appendChild(totpBtn);
+    }
 
     // 当用户通过关键词搜出主库（如 192.168.19.3），可在当前页面（如 openwrt.lan）一键绑定为同站别名并填充
     if (query && activeTab?.url && /^https?:\/\//i.test(activeTab.url)) {
@@ -204,16 +233,20 @@ async function refreshMatches({ tryAutoFill = false } = {}) {
     elItemList.appendChild(card);
   }
 
-  // 点击扩展图标打开面板时：若已解锁、唯一匹配且当前网页存在可见密码框，则立即自动填充并收起
+  // 点击扩展图标打开面板时：已解锁且唯一匹配
+  // - 阶段一（存在可见密码框）：填充账号密码（含 2FA 时自动复制验证码）并收起
+  // - 阶段二（无密码框但有 OTP 输入框，且账号启用了 2FA）：自动填充 2FA 验证码并收起
   if (tryAutoFill && !userInteracted && !query && isUnlocked && items.length === 1) {
-    const hasPwdInput = await pageHasVisiblePasswordInput();
+    const pageState = await getPageInputState();
     if (userInteracted) {
       return;
     }
-    if (hasPwdInput) {
+    if (pageState.hasPasswordInput) {
       await handleAutofill(items[0].id, false, { isAuto: true });
+    } else if (pageState.hasTotpInput && items[0].hasTotp) {
+      await handleTotpAutofill(items[0].id, { isAuto: true });
     } else if (canScriptActiveTab()) {
-      elMatchHint.textContent = '当前网页匹配到 1 条记录（页面无可见密码框，未自动填入）';
+      elMatchHint.textContent = '当前网页匹配到 1 条记录（页面无可见密码或验证码框，未自动填入）';
     }
   }
 }
@@ -245,7 +278,7 @@ async function handleAutofill(itemId, copyOnly, options = {}) {
   if (typeof resp.data.unlocked === 'boolean') {
     updateLockUi(resp.data.unlocked);
   }
-  const { loginName, password } = resp.data;
+  const { loginName, password, totpCode } = resp.data;
 
   if (copyOnly) {
     await navigator.clipboard.writeText(password);
@@ -254,7 +287,75 @@ async function handleAutofill(itemId, copyOnly, options = {}) {
     return;
   }
 
-  await injectFillToActiveTab(loginName, password, { isAuto: Boolean(options.isAuto) });
+  await injectFillToActiveTab(loginName, password, {
+    isAuto: Boolean(options.isAuto),
+    totpCode,
+  });
+}
+
+async function handleCopyTotp(itemId) {
+  userInteracted = true;
+  cancelAutoClose();
+  hideAlert();
+  const inlineMaster = elMasterInput.value;
+  if (!isUnlocked && !inlineMaster) {
+    showAlert('请先在上方输入框填写主密码，即可计算并复制 2FA 验证码');
+    elMasterInput.focus();
+    return;
+  }
+
+  const resp = await sendBg('totp', {
+    id: itemId,
+    masterPassword: inlineMaster || undefined,
+  });
+
+  if (!resp.ok) {
+    showAlert(resp.error);
+    if (!isUnlocked) {
+      elMasterInput.focus();
+      elMasterInput.select();
+    }
+    return;
+  }
+
+  elMasterInput.value = '';
+  if (typeof resp.data.unlocked === 'boolean') {
+    updateLockUi(resp.data.unlocked);
+  }
+  await navigator.clipboard.writeText(resp.data.totpCode);
+  showAlert(`✓ 已复制 2FA 验证码（剩余 ${resp.data.totpRemainingSeconds}s）`, 'success');
+}
+
+async function handleTotpAutofill(itemId, options = {}) {
+  hideAlert();
+  const inlineMaster = options.inlineMasterOverride ?? elMasterInput.value;
+  if (!isUnlocked && !inlineMaster) {
+    showAlert('请先在上方输入框填写主密码，即可填入 2FA 验证码');
+    elMasterInput.focus();
+    return;
+  }
+
+  const resp = await sendBg('totp', {
+    id: itemId,
+    masterPassword: inlineMaster || undefined,
+  });
+
+  if (!resp.ok) {
+    showAlert(resp.error);
+    if (!isUnlocked) {
+      elMasterInput.focus();
+      elMasterInput.select();
+    }
+    return;
+  }
+
+  elMasterInput.value = '';
+  if (typeof resp.data.unlocked === 'boolean') {
+    updateLockUi(resp.data.unlocked);
+  }
+  await injectTotpToActiveTab(resp.data.totpCode, {
+    isAuto: Boolean(options.isAuto),
+  });
 }
 
 async function handleBindAliasAndFill(itemId) {
@@ -285,10 +386,46 @@ async function handleBindAliasAndFill(itemId) {
   if (typeof resp.data.unlocked === 'boolean') {
     updateLockUi(resp.data.unlocked);
   }
-  await injectFillToActiveTab(resp.data.loginName, resp.data.password);
+  await injectFillToActiveTab(resp.data.loginName, resp.data.password, {
+    totpCode: resp.data.totpCode,
+  });
 }
 
-async function injectFillToActiveTab(loginName, password, { isAuto = false } = {}) {
+async function injectTotpToActiveTab(totpCode, { isAuto = false } = {}) {
+  if (!activeTab?.id) {
+    showAlert('无法访问当前浏览器标签页');
+    return;
+  }
+
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId: activeTab.id },
+      func: fillTotpIntoPage,
+      args: [totpCode],
+    });
+    const outcome = results?.[0]?.result;
+    if (outcome?.filled) {
+      scheduleAutoClose('✓ 已自动填入 2FA 验证码');
+    } else if (!isAuto) {
+      await navigator.clipboard.writeText(totpCode);
+      showAlert(
+        `${outcome?.reason || '未找到验证码框'}，已自动将 2FA 验证码复制到剪贴板`,
+        'success'
+      );
+    }
+  } catch (_) {
+    if (!isAuto) {
+      await navigator.clipboard.writeText(totpCode);
+      showAlert('当前特殊页面限制脚本注入，2FA 验证码已自动复制到剪贴板！', 'success');
+    }
+  }
+}
+
+async function injectFillToActiveTab(
+  loginName,
+  password,
+  { isAuto = false, totpCode = null } = {}
+) {
   if (!activeTab?.id) {
     showAlert('无法访问当前浏览器标签页');
     return;
@@ -302,11 +439,35 @@ async function injectFillToActiveTab(loginName, password, { isAuto = false } = {
     });
     const outcome = results?.[0]?.result;
     if (outcome?.filled) {
+      if (totpCode) {
+        let totpCopied = false;
+        try {
+          await navigator.clipboard.writeText(totpCode);
+          totpCopied = true;
+        } catch (_) {
+          totpCopied = false;
+        }
+        if (totpCopied) {
+          scheduleAutoClose('✓ 已自动填入网页，2FA 验证码已复制');
+          return;
+        }
+      }
       const accountLabel = loginName ? `（${loginName}）` : '';
       scheduleAutoClose(
         isAuto ? `✓ 已自动填入网页${accountLabel}` : `✓ 已成功自动填入网页${accountLabel}`
       );
     } else if (!isAuto) {
+      if (totpCode) {
+        const otpResults = await chrome.scripting.executeScript({
+          target: { tabId: activeTab.id },
+          func: fillTotpIntoPage,
+          args: [totpCode],
+        });
+        if (otpResults?.[0]?.result?.filled) {
+          scheduleAutoClose('✓ 已自动填入 2FA 验证码');
+          return;
+        }
+      }
       await navigator.clipboard.writeText(password);
       showAlert(
         `${outcome?.reason || '未找到密码框'}，已自动将密码复制到剪贴板供直接粘贴`,
@@ -371,12 +532,22 @@ async function handleUnlockSubmit() {
   }
 
   const query = elSearchInput.value.trim();
-  if (!query && currentMatchedItems.length === 1 && (await pageHasVisiblePasswordInput())) {
-    await handleAutofill(currentMatchedItems[0].id, false, {
-      inlineMasterOverride: pwd,
-      isAuto: true,
-    });
-    return;
+  if (!query && currentMatchedItems.length === 1) {
+    const pageState = await getPageInputState();
+    if (pageState.hasPasswordInput) {
+      await handleAutofill(currentMatchedItems[0].id, false, {
+        inlineMasterOverride: pwd,
+        isAuto: true,
+      });
+      return;
+    }
+    if (pageState.hasTotpInput && currentMatchedItems[0].hasTotp) {
+      await handleTotpAutofill(currentMatchedItems[0].id, {
+        inlineMasterOverride: pwd,
+        isAuto: true,
+      });
+      return;
+    }
   }
 
   const resp = await sendBg('unlock', { masterPassword: pwd });
@@ -443,6 +614,9 @@ document.getElementById('create-form').addEventListener('submit', async (e) => {
     .map((s) => s.trim())
     .filter(Boolean);
 
+  const totpInputEl = document.getElementById('new-totp-secret');
+  const totpSecret = totpInputEl?.value.trim() || undefined;
+
   const payload = {
     webName: document.getElementById('new-web-name').value.trim(),
     webAddr: document.getElementById('new-web-addr').value.trim(),
@@ -450,6 +624,7 @@ document.getElementById('create-form').addEventListener('submit', async (e) => {
     loginName: document.getElementById('new-login-name').value.trim(),
     passwordLength: document.getElementById('new-pwd-len').value.trim() || '811',
     allowSpec: document.getElementById('new-allow-spec').value.trim(),
+    totpSecret,
     memo: document.getElementById('new-memo').value.trim(),
     webIcon: activeTab?.favIconUrl || '',
     masterPassword: inlineMaster || undefined,
@@ -462,10 +637,15 @@ document.getElementById('create-form').addEventListener('submit', async (e) => {
   }
 
   elMasterInput.value = '';
+  if (totpInputEl) {
+    totpInputEl.value = '';
+  }
   if (typeof resp.data.unlocked === 'boolean') {
     updateLockUi(resp.data.unlocked);
   }
-  await injectFillToActiveTab(resp.data.loginName, resp.data.password);
+  await injectFillToActiveTab(resp.data.loginName, resp.data.password, {
+    totpCode: resp.data.totpCode,
+  });
 });
 
 (async () => {

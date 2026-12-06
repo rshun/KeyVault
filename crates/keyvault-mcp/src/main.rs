@@ -228,7 +228,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
                 "activeItemCount": active_items.len(),
                 "trashItemCount": deleted_count,
                 "knownVaults": local_cfg.known_vaults,
-                "securityPolicy": "MCP 仅通过系统密钥环管理站点元数据与派生规则，密码明文零暴露"
+                "securityPolicy": "MCP 仅通过系统密钥环管理站点元数据与派生规则，密码明文与 TOTP 种子零暴露"
             }))
         }
         "vault_list_items" => {
@@ -619,9 +619,9 @@ mod tests {
 
         let session =
             VaultSession::create_new(&vault_path, vault_secret, master_secret).unwrap();
-        // 添加一条固定密码记录以验证 MCP 绝不会泄露固定密码
+        // 添加一条固定密码 + TOTP 记录以验证 MCP 绝不会泄露固定密码或 TOTP 种子
         session
-            .upsert_custom_item(
+            .save_custom_item_with_totp(
                 None,
                 ItemMeta {
                     web_name: "Internal Portal".to_string(),
@@ -629,7 +629,8 @@ mod tests {
                     login_name: "staff_01".to_string(),
                     ..Default::default()
                 },
-                "TopSecretFixedPwd_7766!",
+                Some("TopSecretFixedPwd_7766!"),
+                keyvault_core::TotpUpdate::Set("JBSWY3DPEHPK3PXP".to_string()),
                 "test",
             )
             .unwrap();
@@ -660,11 +661,14 @@ mod tests {
         .unwrap();
         let created_id = create_out["item"]["id"].as_str().unwrap().to_string();
 
-        // 3. 搜索与列表脱敏检查（确保既不包含主密码，也不包含派生密码和自定义固定密码）
+        // 3. 搜索与列表脱敏检查（确保既不包含主密码，也不包含派生密码、自定义固定密码或 TOTP 种子）
         let all_out = dispatch_tool("vault_list_items", &json!({ "vaultPath": vault_path_str })).unwrap();
         let serialized = serde_json::to_string(&all_out).unwrap();
         assert!(!serialized.contains(master_secret));
         assert!(!serialized.contains("TopSecretFixedPwd_7766!"));
+        assert!(!serialized.contains("JBSWY3DPEHPK3PXP"));
+        assert!(!serialized.contains("totpCode"));
+        assert!(serialized.contains("\"hasTotp\":true"));
         assert_eq!(all_out["count"], 2);
 
         // 4. 轮换代数 + 历史回滚 + 软删除与恢复

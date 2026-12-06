@@ -4,9 +4,13 @@ use crate::crypto::{
 };
 use crate::error::{KeyVaultError, Result};
 use crate::generator::{derive_site_password, extract_hostname_or_raw, DeriveParams};
-use crate::models::{HistoryEntry, ItemMeta, LegacyJsonRecord, PasswordMode, VaultItemSummary};
+use crate::models::{
+    HistoryEntry, ItemMeta, LegacyJsonRecord, PasswordMode, TotpUpdate, VaultItemSummary,
+};
+use crate::totp::{generate_totp_at, generate_totp_now, parse_totp_input, TotpCode, TotpConfig};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -224,7 +228,7 @@ impl VaultSession {
             list
         };
 
-        let mut reencrypted_count = 0usize;
+        let mut reencrypted_ids: HashSet<String> = HashSet::new();
         for (id, old_blob) in custom_rows {
             if old_blob.is_empty() {
                 continue;
@@ -235,7 +239,35 @@ impl VaultSession {
                 "UPDATE vault_items SET custom_pwd_cipher = ?1 WHERE id = ?2",
                 params![new_blob, id],
             )?;
-            reencrypted_count += 1;
+            reencrypted_ids.insert(id);
+        }
+
+        let totp_rows: Vec<(String, Vec<u8>)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, totp_cipher FROM vault_items WHERE totp_cipher IS NOT NULL",
+            )?;
+            let mapped = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })?;
+            let mut list = Vec::new();
+            for r in mapped {
+                list.push(r?);
+            }
+            list
+        };
+
+        for (id, old_blob) in totp_rows {
+            if old_blob.is_empty() {
+                continue;
+            }
+            let aad = totp_aad(&id);
+            let plain = Zeroizing::new(decrypt_aead(&old_master_key, &old_blob, &aad)?);
+            let new_blob = encrypt_aead(&new_master_key, &plain, &aad)?;
+            tx.execute(
+                "UPDATE vault_items SET totp_cipher = ?1 WHERE id = ?2",
+                params![new_blob, id],
+            )?;
+            reencrypted_ids.insert(id);
         }
 
         let history_rows: Vec<(String, String, Vec<u8>)> = {
@@ -270,6 +302,39 @@ impl VaultSession {
             }
         }
 
+        let history_totp_rows: Vec<(String, String, Vec<u8>)> = {
+            let mut stmt = tx.prepare(
+                "SELECT history_id, item_id, snapshot_totp FROM item_history WHERE snapshot_totp IS NOT NULL",
+            )?;
+            let mapped = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            })?;
+            let mut list = Vec::new();
+            for r in mapped {
+                list.push(r?);
+            }
+            list
+        };
+
+        for (history_id, item_id, old_blob) in history_totp_rows {
+            if old_blob.is_empty() {
+                continue;
+            }
+            let aad = totp_aad(&item_id);
+            if let Ok(plain_raw) = decrypt_aead(&old_master_key, &old_blob, &aad) {
+                let plain = Zeroizing::new(plain_raw);
+                let new_blob = encrypt_aead(&new_master_key, &plain, &aad)?;
+                tx.execute(
+                    "UPDATE item_history SET snapshot_totp = ?1 WHERE history_id = ?2",
+                    params![new_blob, history_id],
+                )?;
+            }
+        }
+
         upsert_meta(&tx, META_MASTER_SALT, &new_master_salt)?;
         upsert_meta(&tx, META_MASTER_VERIFIER, &new_master_verifier)?;
         tx.commit()?;
@@ -281,7 +346,7 @@ impl VaultSession {
             master_key: new_master_key,
         });
 
-        Ok(reencrypted_count)
+        Ok(reencrypted_ids.len())
     }
 
     /// 紧急重置主密码（适用于建库时手滑输错主密码）：显式验证「保险库密钥（原配置文件密码）」后重置主密码校验指纹。
@@ -316,12 +381,25 @@ impl VaultSession {
             create_key_verifier(&new_master_key, META_MASTER_VERIFIER.as_bytes())?;
 
         let tx = conn.unchecked_transaction()?;
-        let cleared_custom_count = tx.execute(
+        let affected_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM vault_items WHERE custom_pwd_cipher IS NOT NULL OR mode = 'custom' OR totp_cipher IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        tx.execute(
             "UPDATE vault_items SET mode = 'derived', custom_pwd_cipher = NULL WHERE custom_pwd_cipher IS NOT NULL OR mode = 'custom'",
             [],
         )?;
         tx.execute(
+            "UPDATE vault_items SET totp_cipher = NULL WHERE totp_cipher IS NOT NULL",
+            [],
+        )?;
+        tx.execute(
             "UPDATE item_history SET mode = 'derived', snapshot_custom_pwd = NULL WHERE snapshot_custom_pwd IS NOT NULL OR mode = 'custom'",
+            [],
+        )?;
+        tx.execute(
+            "UPDATE item_history SET snapshot_totp = NULL WHERE snapshot_totp IS NOT NULL",
             [],
         )?;
         upsert_meta(&tx, META_MASTER_SALT, &new_master_salt)?;
@@ -335,16 +413,16 @@ impl VaultSession {
             master_key: new_master_key,
         });
 
-        Ok(cleared_custom_count)
+        Ok(affected_count.max(0) as usize)
     }
 
     /// 列出全部记录摘要（脱敏，不含任何密码明文）。
     pub fn list_items(&self, include_deleted: bool) -> Result<Vec<VaultItemSummary>> {
         let conn = open_cloud_safe_sqlite(&self.vault_path)?;
         let sql = if include_deleted {
-            "SELECT id, mode, encrypted_meta, custom_pwd_cipher, is_deleted, created_at, updated_at FROM vault_items"
+            "SELECT id, mode, encrypted_meta, custom_pwd_cipher, totp_cipher, is_deleted, created_at, updated_at FROM vault_items"
         } else {
-            "SELECT id, mode, encrypted_meta, custom_pwd_cipher, is_deleted, created_at, updated_at FROM vault_items WHERE is_deleted = 0"
+            "SELECT id, mode, encrypted_meta, custom_pwd_cipher, totp_cipher, is_deleted, created_at, updated_at FROM vault_items WHERE is_deleted = 0"
         };
 
         let mut stmt = conn.prepare(sql)?;
@@ -354,21 +432,32 @@ impl VaultSession {
                 row.get::<_, String>(1)?,
                 row.get::<_, Vec<u8>>(2)?,
                 row.get::<_, Option<Vec<u8>>>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, String>(5)?,
+                row.get::<_, Option<Vec<u8>>>(4)?,
+                row.get::<_, i64>(5)?,
                 row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
             ))
         })?;
 
         let mut items = Vec::new();
         for r in rows {
-            let (id, mode_str, enc_meta, custom_cipher, is_deleted, created_at, updated_at) = r?;
+            let (
+                id,
+                mode_str,
+                enc_meta,
+                custom_cipher,
+                totp_cipher,
+                is_deleted,
+                created_at,
+                updated_at,
+            ) = r?;
             let meta = self.decrypt_item_meta(&id, &enc_meta)?;
             items.push(VaultItemSummary {
                 id,
                 mode: PasswordMode::from_db(&mode_str),
                 meta,
                 has_custom_password: custom_cipher.as_ref().is_some_and(|b| !b.is_empty()),
+                has_totp: totp_cipher.as_ref().is_some_and(|b| !b.is_empty()),
                 is_deleted: is_deleted != 0,
                 created_at,
                 updated_at,
@@ -487,7 +576,7 @@ impl VaultSession {
         let conn = open_cloud_safe_sqlite(&self.vault_path)?;
         let row = conn
             .query_row(
-                "SELECT id, mode, encrypted_meta, custom_pwd_cipher, is_deleted, created_at, updated_at FROM vault_items WHERE id = ?1",
+                "SELECT id, mode, encrypted_meta, custom_pwd_cipher, totp_cipher, is_deleted, created_at, updated_at FROM vault_items WHERE id = ?1",
                 params![id],
                 |row| {
                     Ok((
@@ -495,22 +584,25 @@ impl VaultSession {
                         row.get::<_, String>(1)?,
                         row.get::<_, Vec<u8>>(2)?,
                         row.get::<_, Option<Vec<u8>>>(3)?,
-                        row.get::<_, i64>(4)?,
-                        row.get::<_, String>(5)?,
+                        row.get::<_, Option<Vec<u8>>>(4)?,
+                        row.get::<_, i64>(5)?,
                         row.get::<_, String>(6)?,
+                        row.get::<_, String>(7)?,
                     ))
                 },
             )
             .optional()?
             .ok_or_else(|| KeyVaultError::NotFound(id.to_string()))?;
 
-        let (id, mode_str, enc_meta, custom_cipher, is_deleted, created_at, updated_at) = row;
+        let (id, mode_str, enc_meta, custom_cipher, totp_cipher, is_deleted, created_at, updated_at) =
+            row;
         let meta = self.decrypt_item_meta(&id, &enc_meta)?;
         Ok(VaultItemSummary {
             id,
             mode: PasswordMode::from_db(&mode_str),
             meta,
             has_custom_password: custom_cipher.as_ref().is_some_and(|b| !b.is_empty()),
+            has_totp: totp_cipher.as_ref().is_some_and(|b| !b.is_empty()),
             is_deleted: is_deleted != 0,
             created_at,
             updated_at,
@@ -518,17 +610,62 @@ impl VaultSession {
     }
 
     /// 新建「KeyMaster 算法派生模式」记录（无需主密码，MCP 与桌面端均可调用）。
-    pub fn create_derived_item(&self, mut meta: ItemMeta, _source: &str) -> Result<VaultItemSummary> {
-        normalize_meta(&mut meta)?;
-        let id = Uuid::now_v7().to_string();
-        let now = Utc::now().to_rfc3339();
-        let enc_meta = self.encrypt_item_meta(&id, &meta)?;
+    pub fn create_derived_item(&self, meta: ItemMeta, source: &str) -> Result<VaultItemSummary> {
+        self.save_derived_item_with_totp(None, meta, TotpUpdate::Keep, source)
+    }
 
+    /// 新建或保存「KeyMaster 算法派生模式」记录，并支持在同一次提交中设置/更新/清除 2FA TOTP。
+    pub fn save_derived_item_with_totp(
+        &self,
+        existing_id: Option<&str>,
+        mut meta: ItemMeta,
+        totp: TotpUpdate,
+        source: &str,
+    ) -> Result<VaultItemSummary> {
+        normalize_meta(&mut meta)?;
         let conn = open_cloud_safe_sqlite(&self.vault_path)?;
+        let now = Utc::now().to_rfc3339();
+
+        if let Some(id) = existing_id.filter(|s| !s.trim().is_empty()) {
+            let new_totp_cipher = self.prepare_totp_cipher_update(id, &totp)?;
+            let tx = conn.unchecked_transaction()?;
+            record_history_snapshot(&tx, id, "update", source, &now)?;
+            let enc_meta = self.encrypt_item_meta(id, &meta)?;
+            let changed = match new_totp_cipher {
+                None => tx.execute(
+                    "UPDATE vault_items SET mode = ?1, encrypted_meta = ?2, custom_pwd_cipher = NULL, updated_at = ?3 WHERE id = ?4",
+                    params![PasswordMode::Derived.as_str(), enc_meta, now, id],
+                )?,
+                Some(totp_opt) => tx.execute(
+                    "UPDATE vault_items SET mode = ?1, encrypted_meta = ?2, custom_pwd_cipher = NULL, totp_cipher = ?3, updated_at = ?4 WHERE id = ?5",
+                    params![PasswordMode::Derived.as_str(), enc_meta, totp_opt, now, id],
+                )?,
+            };
+            if changed == 0 {
+                return Err(KeyVaultError::NotFound(id.to_string()));
+            }
+            tx.commit()?;
+            return self.get_item(id);
+        }
+
+        let id = Uuid::now_v7().to_string();
+        let totp_cipher = match self.prepare_totp_cipher_update(&id, &totp)? {
+            Some(v) => v,
+            None => None,
+        };
+        let has_totp = totp_cipher.is_some();
+        let enc_meta = self.encrypt_item_meta(&id, &meta)?;
         conn.execute(
-            "INSERT INTO vault_items (id, mode, encrypted_meta, custom_pwd_cipher, is_deleted, created_at, updated_at)
-             VALUES (?1, ?2, ?3, NULL, 0, ?4, ?5)",
-            params![id, PasswordMode::Derived.as_str(), enc_meta, now, now],
+            "INSERT INTO vault_items (id, mode, encrypted_meta, custom_pwd_cipher, totp_cipher, is_deleted, created_at, updated_at)
+             VALUES (?1, ?2, ?3, NULL, ?4, 0, ?5, ?6)",
+            params![
+                id,
+                PasswordMode::Derived.as_str(),
+                enc_meta,
+                totp_cipher,
+                now,
+                now
+            ],
         )?;
 
         Ok(VaultItemSummary {
@@ -536,6 +673,7 @@ impl VaultSession {
             mode: PasswordMode::Derived,
             meta,
             has_custom_password: false,
+            has_totp,
             is_deleted: false,
             created_at: now.clone(),
             updated_at: now,
@@ -546,31 +684,95 @@ impl VaultSession {
     pub fn upsert_custom_item(
         &self,
         existing_id: Option<&str>,
-        mut meta: ItemMeta,
+        meta: ItemMeta,
         custom_password: &str,
         source: &str,
     ) -> Result<VaultItemSummary> {
-        let unlocked = self.unlocked.as_ref().ok_or(KeyVaultError::VaultLocked)?;
         if custom_password.is_empty() {
             return Err(KeyVaultError::InvalidInput(
                 "自定义固定密码不能为空".to_string(),
             ));
         }
-        normalize_meta(&mut meta)?;
+        self.save_custom_item_with_totp(
+            existing_id,
+            meta,
+            Some(custom_password),
+            TotpUpdate::Keep,
+            source,
+        )
+    }
 
+    /// 新建或修改「自定义固定密码模式」记录，支持密码保持不变与同步设置/更新/清除 2FA TOTP。
+    pub fn save_custom_item_with_totp(
+        &self,
+        existing_id: Option<&str>,
+        mut meta: ItemMeta,
+        custom_password: Option<&str>,
+        totp: TotpUpdate,
+        source: &str,
+    ) -> Result<VaultItemSummary> {
+        normalize_meta(&mut meta)?;
+        let non_empty_pwd = custom_password.filter(|p| !p.is_empty());
         let conn = open_cloud_safe_sqlite(&self.vault_path)?;
         let now = Utc::now().to_rfc3339();
 
-        if let Some(id) = existing_id {
+        if let Some(id) = existing_id.filter(|s| !s.trim().is_empty()) {
+            let custom_cipher = match non_empty_pwd {
+                Some(pwd) => {
+                    let unlocked = self.unlocked.as_ref().ok_or(KeyVaultError::VaultLocked)?;
+                    Some(encrypt_aead(
+                        &unlocked.master_key,
+                        pwd.as_bytes(),
+                        id.as_bytes(),
+                    )?)
+                }
+                None => {
+                    let has_existing_custom: Option<Option<Vec<u8>>> = conn
+                        .query_row(
+                            "SELECT custom_pwd_cipher FROM vault_items WHERE id = ?1",
+                            params![id],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    match has_existing_custom {
+                        None => return Err(KeyVaultError::NotFound(id.to_string())),
+                        Some(None) => {
+                            return Err(KeyVaultError::InvalidInput(
+                                "切换为自定义固定密码模式时，密码不能为空".to_string(),
+                            ));
+                        }
+                        Some(Some(b)) if b.is_empty() => {
+                            return Err(KeyVaultError::InvalidInput(
+                                "切换为自定义固定密码模式时，密码不能为空".to_string(),
+                            ));
+                        }
+                        Some(Some(_)) => None,
+                    }
+                }
+            };
+            let new_totp_cipher = self.prepare_totp_cipher_update(id, &totp)?;
+
             let tx = conn.unchecked_transaction()?;
             record_history_snapshot(&tx, id, "update_custom", source, &now)?;
             let enc_meta = self.encrypt_item_meta(id, &meta)?;
-            let custom_cipher =
-                encrypt_aead(&unlocked.master_key, custom_password.as_bytes(), id.as_bytes())?;
-            let changed = tx.execute(
-                "UPDATE vault_items SET mode = ?1, encrypted_meta = ?2, custom_pwd_cipher = ?3, updated_at = ?4 WHERE id = ?5",
-                params![PasswordMode::Custom.as_str(), enc_meta, custom_cipher, now, id],
-            )?;
+            let changed = match (custom_cipher, new_totp_cipher) {
+                (Some(cp), Some(totp_opt)) => tx.execute(
+                    "UPDATE vault_items SET mode = ?1, encrypted_meta = ?2, custom_pwd_cipher = ?3, totp_cipher = ?4, updated_at = ?5 WHERE id = ?6",
+                    params![PasswordMode::Custom.as_str(), enc_meta, cp, totp_opt, now, id],
+                )?,
+                (Some(cp), None) => tx.execute(
+                    "UPDATE vault_items SET mode = ?1, encrypted_meta = ?2, custom_pwd_cipher = ?3, updated_at = ?4 WHERE id = ?5",
+                    params![PasswordMode::Custom.as_str(), enc_meta, cp, now, id],
+                )?,
+                (None, Some(totp_opt)) => tx.execute(
+                    "UPDATE vault_items SET mode = ?1, encrypted_meta = ?2, totp_cipher = ?3, updated_at = ?4 WHERE id = ?5",
+                    params![PasswordMode::Custom.as_str(), enc_meta, totp_opt, now, id],
+                )?,
+                (None, None) => tx.execute(
+                    "UPDATE vault_items SET mode = ?1, encrypted_meta = ?2, updated_at = ?3 WHERE id = ?4",
+                    params![PasswordMode::Custom.as_str(), enc_meta, now, id],
+                )?,
+            };
             if changed == 0 {
                 return Err(KeyVaultError::NotFound(id.to_string()));
             }
@@ -578,17 +780,32 @@ impl VaultSession {
             return self.get_item(id);
         }
 
+        let unlocked = self.unlocked.as_ref().ok_or(KeyVaultError::VaultLocked)?;
+        let pwd = non_empty_pwd.ok_or_else(|| {
+            KeyVaultError::InvalidInput("新建自定义固定密码记录时，密码不能为空".to_string())
+        })?;
+
         let id = Uuid::now_v7().to_string();
         let enc_meta = self.encrypt_item_meta(&id, &meta)?;
-        let custom_cipher = encrypt_aead(
-            &unlocked.master_key,
-            custom_password.as_bytes(),
-            id.as_bytes(),
-        )?;
+        let custom_cipher = encrypt_aead(&unlocked.master_key, pwd.as_bytes(), id.as_bytes())?;
+        let totp_cipher = match self.prepare_totp_cipher_update(&id, &totp)? {
+            Some(v) => v,
+            None => None,
+        };
+        let has_totp = totp_cipher.is_some();
+
         conn.execute(
-            "INSERT INTO vault_items (id, mode, encrypted_meta, custom_pwd_cipher, is_deleted, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6)",
-            params![id, PasswordMode::Custom.as_str(), enc_meta, custom_cipher, now, now],
+            "INSERT INTO vault_items (id, mode, encrypted_meta, custom_pwd_cipher, totp_cipher, is_deleted, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7)",
+            params![
+                id,
+                PasswordMode::Custom.as_str(),
+                enc_meta,
+                custom_cipher,
+                totp_cipher,
+                now,
+                now
+            ],
         )?;
 
         Ok(VaultItemSummary {
@@ -596,10 +813,71 @@ impl VaultSession {
             mode: PasswordMode::Custom,
             meta,
             has_custom_password: true,
+            has_totp,
             is_deleted: false,
             created_at: now.clone(),
             updated_at: now,
         })
+    }
+
+    /// 独立绑定、替换或清除指定记录的 2FA TOTP 密钥（支持派生与自定义模式，自动记录历史快照）。
+    pub fn set_item_totp(
+        &self,
+        id: &str,
+        totp_input: Option<&str>,
+        source: &str,
+    ) -> Result<VaultItemSummary> {
+        let update = match totp_input.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => TotpUpdate::Set(raw.to_string()),
+            None => TotpUpdate::Clear,
+        };
+        let action = match &update {
+            TotpUpdate::Set(_) => "update_totp",
+            TotpUpdate::Clear => "clear_totp",
+            TotpUpdate::Keep => "update_totp",
+        };
+        let new_cipher = match self.prepare_totp_cipher_update(id, &update)? {
+            Some(v) => v,
+            None => None,
+        };
+
+        let conn = open_cloud_safe_sqlite(&self.vault_path)?;
+        let now = Utc::now().to_rfc3339();
+        let tx = conn.unchecked_transaction()?;
+        record_history_snapshot(&tx, id, action, source, &now)?;
+        let changed = tx.execute(
+            "UPDATE vault_items SET totp_cipher = ?1, updated_at = ?2 WHERE id = ?3",
+            params![new_cipher, now, id],
+        )?;
+        if changed == 0 {
+            return Err(KeyVaultError::NotFound(id.to_string()));
+        }
+        tx.commit()?;
+        self.get_item(id)
+    }
+
+    /// 使用当前系统时间计算记录的 TOTP 动态口令与剩余秒数（需主密码已解锁，未绑定 2FA 返回 `NotFound`）。
+    pub fn generate_item_totp(&self, id: &str) -> Result<TotpCode> {
+        let cfg = self.load_item_totp_config(id)?.ok_or_else(|| {
+            KeyVaultError::NotFound("该记录尚未绑定两步验证（2FA）密钥".to_string())
+        })?;
+        generate_totp_now(&cfg)
+    }
+
+    /// 使用指定 Unix 时间戳计算记录的 TOTP 动态口令（主要供测试与时间轴对齐验证使用）。
+    pub fn generate_item_totp_at(&self, id: &str, unix_timestamp: u64) -> Result<TotpCode> {
+        let cfg = self.load_item_totp_config(id)?.ok_or_else(|| {
+            KeyVaultError::NotFound("该记录尚未绑定两步验证（2FA）密钥".to_string())
+        })?;
+        generate_totp_at(&cfg, unix_timestamp)
+    }
+
+    /// 若条目绑定了 TOTP 则计算并返回当前动态码与剩余秒数；未绑定则平滑返回 `Ok(None)`。
+    pub fn resolve_item_totp_optional(&self, id: &str) -> Result<Option<TotpCode>> {
+        let Some(cfg) = self.load_item_totp_config(id)? else {
+            return Ok(None);
+        };
+        Ok(Some(generate_totp_now(&cfg)?))
     }
 
     /// 更新记录元数据（自动写入变更前快照至 `item_history`）。
@@ -690,7 +968,7 @@ impl VaultSession {
 
         if let Some(iid) = item_id {
             let mut stmt = conn.prepare(
-                "SELECT history_id, item_id, action, source, mode, snapshot_meta, snapshot_custom_pwd, recorded_at
+                "SELECT history_id, item_id, action, source, mode, snapshot_meta, snapshot_custom_pwd, snapshot_totp, recorded_at
                  FROM item_history WHERE item_id = ?1 ORDER BY recorded_at DESC LIMIT ?2",
             )?;
             let rows = stmt.query_map(params![iid, effective_limit], read_history_row)?;
@@ -705,12 +983,13 @@ impl VaultSession {
                     mode: PasswordMode::from_db(&raw.4),
                     meta,
                     has_custom_password: raw.6.as_ref().is_some_and(|b| !b.is_empty()),
-                    recorded_at: raw.7,
+                    has_totp: raw.7.as_ref().is_some_and(|b| !b.is_empty()),
+                    recorded_at: raw.8,
                 });
             }
         } else {
             let mut stmt = conn.prepare(
-                "SELECT history_id, item_id, action, source, mode, snapshot_meta, snapshot_custom_pwd, recorded_at
+                "SELECT history_id, item_id, action, source, mode, snapshot_meta, snapshot_custom_pwd, snapshot_totp, recorded_at
                  FROM item_history ORDER BY recorded_at DESC LIMIT ?1",
             )?;
             let rows = stmt.query_map(params![effective_limit], read_history_row)?;
@@ -725,7 +1004,8 @@ impl VaultSession {
                     mode: PasswordMode::from_db(&raw.4),
                     meta,
                     has_custom_password: raw.6.as_ref().is_some_and(|b| !b.is_empty()),
-                    recorded_at: raw.7,
+                    has_totp: raw.7.as_ref().is_some_and(|b| !b.is_empty()),
+                    recorded_at: raw.8,
                 });
             }
         }
@@ -737,7 +1017,7 @@ impl VaultSession {
         let conn = open_cloud_safe_sqlite(&self.vault_path)?;
         let snap = conn
             .query_row(
-                "SELECT item_id, mode, snapshot_meta, snapshot_custom_pwd FROM item_history WHERE history_id = ?1",
+                "SELECT item_id, mode, snapshot_meta, snapshot_custom_pwd, snapshot_totp FROM item_history WHERE history_id = ?1",
                 params![history_id],
                 |row| {
                     Ok((
@@ -745,19 +1025,20 @@ impl VaultSession {
                         row.get::<_, String>(1)?,
                         row.get::<_, Vec<u8>>(2)?,
                         row.get::<_, Option<Vec<u8>>>(3)?,
+                        row.get::<_, Option<Vec<u8>>>(4)?,
                     ))
                 },
             )
             .optional()?
             .ok_or_else(|| KeyVaultError::NotFound(format!("历史快照不存在: {history_id}")))?;
 
-        let (item_id, mode, snapshot_meta, snapshot_custom_pwd) = snap;
+        let (item_id, mode, snapshot_meta, snapshot_custom_pwd, snapshot_totp) = snap;
         let now = Utc::now().to_rfc3339();
         let tx = conn.unchecked_transaction()?;
         record_history_snapshot(&tx, &item_id, "pre_rollback", source, &now)?;
         tx.execute(
-            "UPDATE vault_items SET mode = ?1, encrypted_meta = ?2, custom_pwd_cipher = ?3, is_deleted = 0, updated_at = ?4 WHERE id = ?5",
-            params![mode, snapshot_meta, snapshot_custom_pwd, now, item_id],
+            "UPDATE vault_items SET mode = ?1, encrypted_meta = ?2, custom_pwd_cipher = ?3, totp_cipher = ?4, is_deleted = 0, updated_at = ?5 WHERE id = ?6",
+            params![mode, snapshot_meta, snapshot_custom_pwd, snapshot_totp, now, item_id],
         )?;
         tx.commit()?;
 
@@ -852,6 +1133,66 @@ impl VaultSession {
         let plain = decrypt_aead(&self.vault_key, blob, id.as_bytes())?;
         Ok(serde_json::from_slice(&plain)?)
     }
+
+    /// 根据 `TotpUpdate` 决定保持 (`None`)、清除 (`Some(None)`) 还是加密更新 (`Some(Some(blob))`)。
+    fn prepare_totp_cipher_update(
+        &self,
+        id: &str,
+        update: &TotpUpdate,
+    ) -> Result<Option<Option<Vec<u8>>>> {
+        match update {
+            TotpUpdate::Keep => Ok(None),
+            TotpUpdate::Clear => Ok(Some(None)),
+            TotpUpdate::Set(raw) => {
+                let unlocked = self.unlocked.as_ref().ok_or(KeyVaultError::VaultLocked)?;
+                let cfg = parse_totp_input(raw)?;
+                let blob = encrypt_totp_config(&unlocked.master_key, id, &cfg)?;
+                Ok(Some(Some(blob)))
+            }
+        }
+    }
+
+    fn load_item_totp_config(&self, id: &str) -> Result<Option<TotpConfig>> {
+        let conn = open_cloud_safe_sqlite(&self.vault_path)?;
+        let row: Option<Option<Vec<u8>>> = conn
+            .query_row(
+                "SELECT totp_cipher FROM vault_items WHERE id = ?1 AND is_deleted = 0",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        let totp_cipher = row.ok_or_else(|| KeyVaultError::NotFound(id.to_string()))?;
+        let Some(blob) = totp_cipher.filter(|b| !b.is_empty()) else {
+            return Ok(None);
+        };
+
+        let unlocked = self.unlocked.as_ref().ok_or(KeyVaultError::VaultLocked)?;
+        let cfg = decrypt_totp_config(&unlocked.master_key, id, &blob)?;
+        Ok(Some(cfg))
+    }
+}
+
+fn totp_aad(id: &str) -> Vec<u8> {
+    format!("{id}:totp").into_bytes()
+}
+
+fn encrypt_totp_config(
+    master_key: &DerivedKey,
+    id: &str,
+    cfg: &TotpConfig,
+) -> Result<Vec<u8>> {
+    let json_bytes = Zeroizing::new(serde_json::to_vec(cfg)?);
+    encrypt_aead(master_key, &json_bytes, &totp_aad(id))
+}
+
+fn decrypt_totp_config(
+    master_key: &DerivedKey,
+    id: &str,
+    blob: &[u8],
+) -> Result<TotpConfig> {
+    let plain = Zeroizing::new(decrypt_aead(master_key, blob, &totp_aad(id))?);
+    Ok(serde_json::from_slice(&plain)?)
 }
 
 type RawHistoryRow = (
@@ -861,6 +1202,7 @@ type RawHistoryRow = (
     String,
     String,
     Vec<u8>,
+    Option<Vec<u8>>,
     Option<Vec<u8>>,
     String,
 );
@@ -875,6 +1217,7 @@ fn read_history_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawHistoryRow> 
         row.get(5)?,
         row.get(6)?,
         row.get(7)?,
+        row.get(8)?,
     ))
 }
 
@@ -887,23 +1230,24 @@ fn record_history_snapshot(
 ) -> Result<()> {
     let existing = conn
         .query_row(
-            "SELECT mode, encrypted_meta, custom_pwd_cipher FROM vault_items WHERE id = ?1",
+            "SELECT mode, encrypted_meta, custom_pwd_cipher, totp_cipher FROM vault_items WHERE id = ?1",
             params![item_id],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, Vec<u8>>(1)?,
                     row.get::<_, Option<Vec<u8>>>(2)?,
+                    row.get::<_, Option<Vec<u8>>>(3)?,
                 ))
             },
         )
         .optional()?;
 
-    if let Some((mode, enc_meta, custom_pwd)) = existing {
+    if let Some((mode, enc_meta, custom_pwd, totp_cipher)) = existing {
         let history_id = Uuid::now_v7().to_string();
         conn.execute(
-            "INSERT INTO item_history (history_id, item_id, action, source, mode, snapshot_meta, snapshot_custom_pwd, recorded_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO item_history (history_id, item_id, action, source, mode, snapshot_meta, snapshot_custom_pwd, snapshot_totp, recorded_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 history_id,
                 item_id,
@@ -912,6 +1256,7 @@ fn record_history_snapshot(
                 mode,
                 enc_meta,
                 custom_pwd,
+                totp_cipher,
                 recorded_at
             ],
         )?;
@@ -987,6 +1332,7 @@ fn init_schema(conn: &Connection) -> Result<()> {
             mode TEXT NOT NULL,
             encrypted_meta BLOB NOT NULL,
             custom_pwd_cipher BLOB,
+            totp_cipher BLOB,
             is_deleted INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
@@ -999,9 +1345,35 @@ fn init_schema(conn: &Connection) -> Result<()> {
             mode TEXT NOT NULL,
             snapshot_meta BLOB NOT NULL,
             snapshot_custom_pwd BLOB,
+            snapshot_totp BLOB,
             recorded_at TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_item_history_item_id ON item_history(item_id);",
+    )?;
+    ensure_column(conn, "vault_items", "totp_cipher", "BLOB")?;
+    ensure_column(conn, "item_history", "snapshot_totp", "BLOB")?;
+    Ok(())
+}
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, col_type: &str) -> Result<()> {
+    let exists = {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        let mut found = false;
+        for c in cols {
+            if c? == column {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+    if exists {
+        return Ok(());
+    }
+    conn.execute(
+        &format!("ALTER TABLE {table} ADD COLUMN {column} {col_type}"),
+        [],
     )?;
     Ok(())
 }

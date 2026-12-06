@@ -79,7 +79,15 @@ impl Default for ItemMeta {
     }
 }
 
-/// 脱敏后的条目摘要（供桌面端列表与 MCP 安全使用，绝不包含密码明文或固定密码密文）。
+/// TOTP 配置变更指令（支持保持原有、设置/替换新密钥、或清空已有 2FA）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TotpUpdate {
+    Keep,
+    Set(String),
+    Clear,
+}
+
+/// 脱敏后的条目摘要（供桌面端列表与 MCP 安全使用，绝不包含密码明文、固定密码密文或 TOTP 种子）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultItemSummary {
@@ -87,6 +95,8 @@ pub struct VaultItemSummary {
     pub mode: PasswordMode,
     pub meta: ItemMeta,
     pub has_custom_password: bool,
+    #[serde(default)]
+    pub has_totp: bool,
     pub is_deleted: bool,
     pub created_at: String,
     pub updated_at: String,
@@ -103,6 +113,8 @@ pub struct HistoryEntry {
     pub mode: PasswordMode,
     pub meta: ItemMeta,
     pub has_custom_password: bool,
+    #[serde(default)]
+    pub has_totp: bool,
     pub recorded_at: String,
 }
 

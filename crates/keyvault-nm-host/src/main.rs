@@ -1,6 +1,6 @@
 use keyvault_core::{
     register_chrome_and_edge_host, AppLocalConfig, ItemMeta, KeyVaultError, OsKeyringStore, Result,
-    SecretStore, VaultSession,
+    SecretStore, TotpCode, TotpUpdate, VaultSession,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -22,6 +22,7 @@ struct HostState {
     config: AppLocalConfig,
     session: Option<VaultSession>,
     last_activity: Instant,
+    skip_config_reload: bool,
 }
 
 impl HostState {
@@ -32,10 +33,14 @@ impl HostState {
             config,
             session: None,
             last_activity: Instant::now(),
+            skip_config_reload: false,
         }
     }
 
     fn reload_config(&mut self) {
+        if self.skip_config_reload {
+            return;
+        }
         let cfg_path = AppLocalConfig::default_config_path();
         if let Ok(cfg) = AppLocalConfig::load_from(&cfg_path) {
             self.config = cfg;
@@ -225,38 +230,27 @@ fn handle_action(state: &mut HostState, action: &str, payload: &Value) -> Result
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| KeyVaultError::InvalidInput("缺少条目 id".to_string()))?;
-            let inline_master = payload
-                .get("masterPassword")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(|s| Zeroizing::new(s.to_string()));
-
-            state.reload_config();
-            let auto_lock = state.config.auto_lock_minutes;
-            let sess = state.ensure_vault_loaded()?;
-            if !sess.is_master_unlocked() {
-                if let Some(mp) = inline_master {
-                    sess.unlock_master(&mp)?;
-                } else {
-                    return Err(KeyVaultError::VaultLocked);
-                }
-            }
+            let (sess, auto_lock) = ensure_unlocked_for_action(state, payload)?;
 
             let summary = sess.get_item(id)?;
             let pwd = sess.resolve_item_password(id)?;
+            let totp = sess.resolve_item_totp_optional(id)?;
             if auto_lock == 0 {
                 sess.lock_master();
             }
             let unlocked = sess.is_master_unlocked();
 
-            Ok(json!({
+            let mut resp = json!({
                 "id": summary.id,
                 "webName": summary.meta.web_name,
                 "loginName": summary.meta.login_name,
                 "password": &*pwd,
+                "hasTotp": summary.has_totp,
                 "unlocked": unlocked,
                 "autoLockMinutes": auto_lock
-            }))
+            });
+            attach_totp_fields(&mut resp, totp);
+            Ok(resp)
         }
         "bind_alias_and_fill" => {
             let id = payload
@@ -269,57 +263,31 @@ fn handle_action(state: &mut HostState, action: &str, payload: &Value) -> Result
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| KeyVaultError::InvalidInput("缺少要绑定的当前网页地址".to_string()))?;
-            let inline_master = payload
-                .get("masterPassword")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(|s| Zeroizing::new(s.to_string()));
-
-            state.reload_config();
-            let auto_lock = state.config.auto_lock_minutes;
-            let sess = state.ensure_vault_loaded()?;
-            if !sess.is_master_unlocked() {
-                if let Some(mp) = inline_master {
-                    sess.unlock_master(&mp)?;
-                } else {
-                    return Err(KeyVaultError::VaultLocked);
-                }
-            }
+            let (sess, auto_lock) = ensure_unlocked_for_action(state, payload)?;
 
             let updated = sess.add_item_alias(id, alias_url, "browser_ext")?;
             let pwd = sess.resolve_item_password(id)?;
+            let totp = sess.resolve_item_totp_optional(id)?;
             if auto_lock == 0 {
                 sess.lock_master();
             }
             let unlocked = sess.is_master_unlocked();
 
-            Ok(json!({
+            let mut resp = json!({
                 "id": updated.id,
                 "webName": updated.meta.web_name,
                 "aliasAddrs": updated.meta.alias_addrs,
                 "loginName": updated.meta.login_name,
                 "password": &*pwd,
+                "hasTotp": updated.has_totp,
                 "unlocked": unlocked,
                 "autoLockMinutes": auto_lock
-            }))
+            });
+            attach_totp_fields(&mut resp, totp);
+            Ok(resp)
         }
         "create_and_fill" => {
-            let inline_master = payload
-                .get("masterPassword")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(|s| Zeroizing::new(s.to_string()));
-
-            state.reload_config();
-            let auto_lock = state.config.auto_lock_minutes;
-            let sess = state.ensure_vault_loaded()?;
-            if !sess.is_master_unlocked() {
-                if let Some(mp) = inline_master {
-                    sess.unlock_master(&mp)?;
-                } else {
-                    return Err(KeyVaultError::VaultLocked);
-                }
-            }
+            let (sess, auto_lock) = ensure_unlocked_for_action(state, payload)?;
 
             let alias_addrs: Vec<String> = payload
                 .get("aliasAddrs")
@@ -380,22 +348,93 @@ fn handle_action(state: &mut HostState, action: &str, payload: &Value) -> Result
                 favorite: false,
             };
 
-            let created = sess.create_derived_item(meta, "browser_ext")?;
+            let totp_update = match payload
+                .get("totpSecret")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => TotpUpdate::Set(raw.to_string()),
+                None => TotpUpdate::Keep,
+            };
+
+            let created = sess.save_derived_item_with_totp(None, meta, totp_update, "browser_ext")?;
             let pwd = sess.resolve_item_password(&created.id)?;
+            let totp = sess.resolve_item_totp_optional(&created.id)?;
+            if auto_lock == 0 {
+                sess.lock_master();
+            }
+            let unlocked = sess.is_master_unlocked();
+
+            let mut resp = json!({
+                "item": created,
+                "loginName": created.meta.login_name,
+                "password": &*pwd,
+                "hasTotp": created.has_totp,
+                "unlocked": unlocked,
+                "autoLockMinutes": auto_lock
+            });
+            attach_totp_fields(&mut resp, totp);
+            Ok(resp)
+        }
+        "totp" => {
+            let id = payload
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| KeyVaultError::InvalidInput("缺少条目 id".to_string()))?;
+            let (sess, auto_lock) = ensure_unlocked_for_action(state, payload)?;
+
+            let summary = sess.get_item(id)?;
+            let totp = sess.generate_item_totp(id)?;
             if auto_lock == 0 {
                 sess.lock_master();
             }
             let unlocked = sess.is_master_unlocked();
 
             Ok(json!({
-                "item": created,
-                "loginName": created.meta.login_name,
-                "password": &*pwd,
+                "id": summary.id,
+                "webName": summary.meta.web_name,
+                "totpCode": totp.code,
+                "totpRemainingSeconds": totp.remaining_seconds,
+                "totpPeriod": totp.period,
+                "digits": totp.digits,
                 "unlocked": unlocked,
                 "autoLockMinutes": auto_lock
             }))
         }
         _ => Err(KeyVaultError::InvalidInput(format!("未知指令: {action}"))),
+    }
+}
+
+fn ensure_unlocked_for_action<'a>(
+    state: &'a mut HostState,
+    payload: &Value,
+) -> Result<(&'a mut VaultSession, u32)> {
+    let inline_master = payload
+        .get("masterPassword")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|s| Zeroizing::new(s.to_string()));
+
+    state.reload_config();
+    let auto_lock = state.config.auto_lock_minutes;
+    let sess = state.ensure_vault_loaded()?;
+    if !sess.is_master_unlocked() {
+        if let Some(mp) = inline_master {
+            sess.unlock_master(&mp)?;
+        } else {
+            return Err(KeyVaultError::VaultLocked);
+        }
+    }
+    Ok((sess, auto_lock))
+}
+
+fn attach_totp_fields(resp: &mut Value, totp: Option<TotpCode>) {
+    if let Some(t) = totp {
+        resp["totpCode"] = json!(t.code);
+        resp["totpRemainingSeconds"] = json!(t.remaining_seconds);
+        resp["totpPeriod"] = json!(t.period);
     }
 }
 
@@ -480,6 +519,7 @@ mod tests {
             },
             session: Some(sess),
             last_activity: initial_activity,
+            skip_config_reload: true,
         };
 
         state.enforce_auto_lock();
@@ -491,5 +531,129 @@ mod tests {
         state.last_activity = Instant::now() - Duration::from_secs(61);
         state.enforce_auto_lock();
         assert!(!state.session.as_ref().unwrap().is_master_unlocked());
+    }
+
+    #[test]
+    fn autofill_bind_alias_create_and_standalone_totp_actions() {
+        let dir = std::env::temp_dir().join(format!(
+            "keyvault_nm_totp_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault_path = dir.join("totp_nm.keyvault.db");
+        let master = "MasterPwd_NM_Test_2026!";
+        let sess = VaultSession::create_new(&vault_path, "VaultSecret_NM", master).unwrap();
+
+        let item = sess
+            .save_derived_item_with_totp(
+                None,
+                ItemMeta {
+                    web_name: "GitHub".to_string(),
+                    web_addr: "https://github.com".to_string(),
+                    login_name: "octocat".to_string(),
+                    ..Default::default()
+                },
+                TotpUpdate::Set("JBSWY3DPEHPK3PXP".to_string()),
+                "test",
+            )
+            .unwrap();
+        let no_totp_item = sess
+            .create_derived_item(
+                ItemMeta {
+                    web_name: "PlainSite".to_string(),
+                    web_addr: "https://plain.example.com".to_string(),
+                    login_name: "user1".to_string(),
+                    ..Default::default()
+                },
+                "test",
+            )
+            .unwrap();
+
+        let mut cfg = AppLocalConfig {
+            auto_lock_minutes: 15,
+            ..Default::default()
+        };
+        cfg.upsert_vault(
+            sess.vault_id().to_string(),
+            "test".to_string(),
+            vault_path.to_string_lossy().to_string(),
+        );
+
+        let mut state = HostState {
+            config: cfg,
+            session: Some(sess),
+            last_activity: Instant::now(),
+            skip_config_reload: true,
+        };
+
+        // 1. 端到端验证 autofill：含 2FA 的记录返回 totpCode 与剩余秒数
+        let fill_with_totp = handle_action(&mut state, "autofill", &json!({ "id": item.id })).unwrap();
+        assert_eq!(fill_with_totp["hasTotp"], true);
+        let code = fill_with_totp["totpCode"].as_str().unwrap();
+        assert_eq!(code.len(), 6);
+        let rem = fill_with_totp["totpRemainingSeconds"].as_u64().unwrap();
+        assert!((1..=30).contains(&rem));
+        assert_eq!(fill_with_totp["totpPeriod"], 30);
+
+        // 无 2FA 记录的 autofill 不应返回 totpCode
+        let fill_plain =
+            handle_action(&mut state, "autofill", &json!({ "id": no_totp_item.id })).unwrap();
+        assert_eq!(fill_plain["hasTotp"], false);
+        assert!(fill_plain.get("totpCode").is_none());
+
+        // 2. 端到端验证 bind_alias_and_fill 也附带 TOTP 字段
+        let alias_fill = handle_action(
+            &mut state,
+            "bind_alias_and_fill",
+            &json!({ "id": item.id, "aliasUrl": "https://gist.github.com" }),
+        )
+        .unwrap();
+        assert_eq!(alias_fill["hasTotp"], true);
+        assert_eq!(alias_fill["totpCode"].as_str().unwrap().len(), 6);
+
+        // 3. 端到端验证 create_and_fill 可选传入 totpSecret
+        let created_fill = handle_action(
+            &mut state,
+            "create_and_fill",
+            &json!({
+                "webName": "Cloudflare",
+                "webAddr": "https://dash.cloudflare.com",
+                "loginName": "ops@example.com",
+                "totpSecret": "GEZDGNBVGY3TQOJQ",
+            }),
+        )
+        .unwrap();
+        assert_eq!(created_fill["hasTotp"], true);
+        assert_eq!(created_fill["totpCode"].as_str().unwrap().len(), 6);
+        let created_id = created_fill["item"]["id"].as_str().unwrap().to_string();
+
+        // 4. 端到端验证 standalone totp 动作：有 2FA 成功、无 2FA 返回 NotFound
+        let standalone_totp = handle_action(&mut state, "totp", &json!({ "id": created_id })).unwrap();
+        assert_eq!(standalone_totp["totpCode"].as_str().unwrap().len(), 6);
+        assert_eq!(standalone_totp["digits"], 6);
+        assert_eq!(standalone_totp["totpPeriod"], 30);
+
+        assert!(matches!(
+            handle_action(&mut state, "totp", &json!({ "id": no_totp_item.id })),
+            Err(KeyVaultError::NotFound(_))
+        ));
+
+        // 5. 端到端验证 lock 后 totp 返回 VaultLocked，传入 inline masterPassword 后可解锁并返回动态码
+        handle_action(&mut state, "lock", &json!({})).unwrap();
+        assert!(matches!(
+            handle_action(&mut state, "totp", &json!({ "id": item.id })),
+            Err(KeyVaultError::VaultLocked)
+        ));
+        let unlocked_totp = handle_action(
+            &mut state,
+            "totp",
+            &json!({ "id": item.id, "masterPassword": master }),
+        )
+        .unwrap();
+        assert_eq!(unlocked_totp["totpCode"].as_str().unwrap().len(), 6);
+        assert_eq!(unlocked_totp["unlocked"], true);
     }
 }
