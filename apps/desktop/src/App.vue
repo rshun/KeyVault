@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import {
@@ -43,7 +43,6 @@ const unlockMasterPwd = ref('');
 const unlockError = ref('');
 
 const revealedPassword = ref<string | null>(null);
-const seedHostname = ref('');
 const quickAliasInput = ref('');
 const showEditModal = ref(false);
 const showSettingsModal = ref(false);
@@ -231,22 +230,6 @@ const selectedItem = computed(
 
 const selectedRuleParts = computed(() =>
   parseRuleToParts(selectedItem.value?.meta.passwordLength || '811')
-);
-
-watch(
-  () => selectedItem.value?.meta.webAddr,
-  async (addr) => {
-    if (addr) {
-      try {
-        seedHostname.value = await kvApi.extractSeedHostname(addr);
-      } catch {
-        seedHostname.value = addr;
-      }
-    } else {
-      seedHostname.value = '';
-    }
-  },
-  { immediate: true }
 );
 
 async function selectNav(filter: NavFilter) {
@@ -451,56 +434,6 @@ async function handleRemoveAlias(item: VaultItemSummary, aliasToRemove: string) 
   }
 }
 
-async function adjustSelectedRule(part: 'alpha' | 'digit' | 'spec', delta: number) {
-  const cur = selectedItem.value;
-  if (!cur || cur.mode !== 'derived') return;
-  const p = { ...selectedRuleParts.value };
-  if (part === 'alpha') p.alpha = Math.min(52, Math.max(0, p.alpha + delta));
-  if (part === 'digit') p.digit = Math.min(9, Math.max(0, p.digit + delta));
-  if (part === 'spec') p.spec = Math.min(9, Math.max(0, p.spec + delta));
-
-  if (p.alpha + p.digit + p.spec < 6 || (p.alpha === 0 && p.digit === 0)) {
-    notify('密码总长度不能少于 6 位，且字母与数字不能同时为 0');
-    return;
-  }
-
-  const nextMeta: ItemMeta = {
-    ...cur.meta,
-    passwordLength: formatPartsToRuleCode(p.alpha, p.digit, p.spec),
-  };
-  try {
-    const saved = await kvApi.saveDerivedItem(cur.id, nextMeta);
-    const wasRevealed = revealedPassword.value !== null;
-    await refreshVaultData();
-    selectedId.value = saved.id;
-    if (wasRevealed) {
-      revealedPassword.value = await kvApi.revealItemPassword(saved.id);
-    }
-  } catch (err) {
-    notify(String(err));
-  }
-}
-
-async function updateSelectedRawCode(code: string) {
-  const cur = selectedItem.value;
-  if (!cur || cur.mode !== 'derived') return;
-  const clean = code.trim();
-  try {
-    const wasRevealed = revealedPassword.value !== null;
-    const saved = await kvApi.saveDerivedItem(cur.id, {
-      ...cur.meta,
-      passwordLength: clean || '811',
-    });
-    await refreshVaultData();
-    selectedId.value = saved.id;
-    if (wasRevealed) {
-      revealedPassword.value = await kvApi.revealItemPassword(saved.id);
-    }
-  } catch (err) {
-    notify(String(err));
-  }
-}
-
 async function toggleFavorite(item: VaultItemSummary) {
   try {
     const nextMeta = { ...item.meta, favorite: !item.meta.favorite };
@@ -515,15 +448,9 @@ async function toggleFavorite(item: VaultItemSummary) {
   }
 }
 
-async function handleRotate(item: VaultItemSummary) {
-  try {
-    const updated = await kvApi.rotateItem(item.id);
-    await refreshVaultData();
-    selectedId.value = updated.id;
-    notify(`已轮换至第 ${updated.meta.updateTime} 代新密码（旧代数已存入历史快照）`);
-  } catch (err) {
-    notify(String(err));
-  }
+function bumpEditUpdateTime() {
+  const cur = Number(editForm.meta.updateTime);
+  editForm.meta.updateTime = Number.isFinite(cur) && cur >= 1 ? Math.floor(cur) + 1 : 2;
 }
 
 async function handleDelete(item: VaultItemSummary) {
@@ -1312,9 +1239,6 @@ onUnmounted(() => {
                 </div>
               </div>
               <div style="display: flex; align-items: center; gap: 6px; flex-shrink: 0">
-                <span class="kv-badge kv-mono">
-                  {{ it.mode === 'derived' ? it.meta.passwordLength : '固定' }}
-                </span>
                 <button
                   v-if="!it.isDeleted"
                   class="kv-btn"
@@ -1375,7 +1299,7 @@ onUnmounted(() => {
                   <button class="kv-btn" @click="toggleFavorite(selectedItem)">
                     {{ selectedItem.meta.favorite ? '★ 已星标' : '☆ 星标' }}
                   </button>
-                  <button class="kv-btn" @click="openEditItemModal(selectedItem)">编辑</button>
+                  <button class="kv-btn" @click="openEditItemModal(selectedItem)">修改</button>
                   <button class="kv-btn kv-btn-danger" @click="handleDelete(selectedItem)">
                     删除
                   </button>
@@ -1511,7 +1435,7 @@ onUnmounted(() => {
               </div>
             </div>
 
-            <!-- KeyMaster 专属规则可视化调节面板 + 派生种子透视 -->
+            <!-- KeyMaster 派生规则只读面板 -->
             <div
               v-if="selectedItem.mode === 'derived' && !selectedItem.isDeleted"
               style="
@@ -1520,75 +1444,14 @@ onUnmounted(() => {
                 padding: 14px 16px;
                 display: flex;
                 flex-direction: column;
-                gap: 12px;
+                gap: 10px;
               "
             >
               <div style="display: flex; align-items: center; justify-content: space-between">
-                <span style="font-weight: 700; font-size: 12px">KeyMaster 规则可视化调节</span>
+                <span style="font-weight: 700; font-size: 12px">KeyMaster 派生参数（只读）</span>
                 <div style="display: flex; align-items: center; gap: 6px; font-size: 12px">
                   <span style="color: var(--muted)">快捷规则码:</span>
-                  <input
-                    :value="selectedItem.meta.passwordLength"
-                    class="kv-input kv-mono"
-                    style="width: 76px; padding: 4px 8px; text-align: center"
-                    @change="
-                      updateSelectedRawCode(($event.target as HTMLInputElement).value)
-                    "
-                  />
-                </div>
-              </div>
-
-              <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px">
-                <div
-                  style="
-                    padding: 10px;
-                    border-radius: 9px;
-                    background: var(--bg);
-                    border: 1px solid var(--border);
-                    display: flex;
-                    align-items: center;
-                    justify-content: space-between;
-                  "
-                >
-                  <span>字母 <strong class="kv-mono">{{ selectedRuleParts.alpha }}</strong></span>
-                  <span style="display: flex; gap: 4px">
-                    <button class="kv-btn" style="padding: 2px 8px" @click="adjustSelectedRule('alpha', -1)">-</button>
-                    <button class="kv-btn" style="padding: 2px 8px" @click="adjustSelectedRule('alpha', 1)">+</button>
-                  </span>
-                </div>
-                <div
-                  style="
-                    padding: 10px;
-                    border-radius: 9px;
-                    background: var(--bg);
-                    border: 1px solid var(--border);
-                    display: flex;
-                    align-items: center;
-                    justify-content: space-between;
-                  "
-                >
-                  <span>数字 <strong class="kv-mono">{{ selectedRuleParts.digit }}</strong></span>
-                  <span style="display: flex; gap: 4px">
-                    <button class="kv-btn" style="padding: 2px 8px" @click="adjustSelectedRule('digit', -1)">-</button>
-                    <button class="kv-btn" style="padding: 2px 8px" @click="adjustSelectedRule('digit', 1)">+</button>
-                  </span>
-                </div>
-                <div
-                  style="
-                    padding: 10px;
-                    border-radius: 9px;
-                    background: var(--bg);
-                    border: 1px solid var(--border);
-                    display: flex;
-                    align-items: center;
-                    justify-content: space-between;
-                  "
-                >
-                  <span>符号 <strong class="kv-mono">{{ selectedRuleParts.spec }}</strong></span>
-                  <span style="display: flex; gap: 4px">
-                    <button class="kv-btn" style="padding: 2px 8px" @click="adjustSelectedRule('spec', -1)">-</button>
-                    <button class="kv-btn" style="padding: 2px 8px" @click="adjustSelectedRule('spec', 1)">+</button>
-                  </span>
+                  <span class="kv-badge kv-mono">{{ selectedItem.meta.passwordLength }}</span>
                 </div>
               </div>
 
@@ -1599,15 +1462,42 @@ onUnmounted(() => {
                     border-radius: 8px;
                     background: var(--bg);
                     border: 1px solid var(--border);
-                    display: flex;
-                    align-items: center;
-                    justify-content: space-between;
                   "
                 >
-                  <span>代数: <strong class="kv-mono">{{ selectedItem.meta.updateTime }}</strong></span>
-                  <button class="kv-btn kv-btn-primary" style="padding: 3px 8px" @click="handleRotate(selectedItem)">
-                    +1 轮换
-                  </button>
+                  字母: <strong class="kv-mono">{{ selectedRuleParts.alpha }}</strong>
+                </div>
+                <div
+                  style="
+                    padding: 8px 10px;
+                    border-radius: 8px;
+                    background: var(--bg);
+                    border: 1px solid var(--border);
+                  "
+                >
+                  数字: <strong class="kv-mono">{{ selectedRuleParts.digit }}</strong>
+                </div>
+                <div
+                  style="
+                    padding: 8px 10px;
+                    border-radius: 8px;
+                    background: var(--bg);
+                    border: 1px solid var(--border);
+                  "
+                >
+                  符号: <strong class="kv-mono">{{ selectedRuleParts.spec }}</strong>
+                </div>
+              </div>
+
+              <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; font-size: 12px">
+                <div
+                  style="
+                    padding: 8px 10px;
+                    border-radius: 8px;
+                    background: var(--bg);
+                    border: 1px solid var(--border);
+                  "
+                >
+                  代数: <strong class="kv-mono">{{ selectedItem.meta.updateTime }}</strong>
                 </div>
                 <div
                   style="
@@ -1629,19 +1519,6 @@ onUnmounted(() => {
                 >
                   密钥类型: <span class="kv-mono">{{ selectedItem.meta.keyType || '无' }}</span>
                 </div>
-              </div>
-
-              <div
-                class="kv-mono"
-                style="
-                  font-size: 11px;
-                  color: var(--muted);
-                  padding: 7px 10px;
-                  border-radius: 7px;
-                  background: var(--bg);
-                "
-              >
-                派生计算核对：提取主机名="{{ seedHostname }}" | 登录名="{{ selectedItem.meta.loginName }}" | 规则="{{ selectedItem.meta.passwordLength }}" | 符号集="{{ selectedItem.meta.allowSpec }}" | 类型="{{ selectedItem.meta.keyType }}" | 代数={{ selectedItem.meta.updateTime }}
               </div>
             </div>
 
@@ -1737,16 +1614,13 @@ onUnmounted(() => {
                 <td style="color: var(--muted)">{{ it.meta.memo }}</td>
                 <td @click.stop>
                   <div style="display: flex; gap: 6px">
-                    <button class="kv-btn" style="padding: 3px 8px" @click="openEditItemModal(it)">
-                      编辑
-                    </button>
                     <button
-                      v-if="it.mode === 'derived'"
+                      v-if="!it.isDeleted"
                       class="kv-btn"
                       style="padding: 3px 8px"
-                      @click="handleRotate(it)"
+                      @click="openEditItemModal(it)"
                     >
-                      +1 轮换
+                      修改
                     </button>
                   </div>
                 </td>
@@ -1758,12 +1632,12 @@ onUnmounted(() => {
     </div>
   </div>
 
-  <!-- 新建 / 编辑记录弹窗 -->
+  <!-- 新建 / 修改记录弹窗 -->
   <div v-if="showEditModal" class="kv-overlay" @click.self="showEditModal = false">
     <div class="kv-card-modal" style="max-width: 560px">
       <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px">
         <h3 style="font-size: 16px; font-weight: 700">
-          {{ editForm.id ? '编辑记录' : '新建密码记录' }}
+          {{ editForm.id ? '修改记录' : '新建密码记录' }}
         </h3>
         <div class="kv-seg">
           <button
@@ -1830,7 +1704,14 @@ onUnmounted(() => {
         </div>
 
         <template v-if="editForm.mode === 'derived'">
-          <div style="display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px">
+          <div
+            style="display: grid; gap: 8px"
+            :style="{
+              gridTemplateColumns: editForm.id
+                ? '0.9fr 0.85fr 0.85fr 0.85fr 1.65fr'
+                : 'repeat(5, 1fr)',
+            }"
+          >
             <div>
               <label style="font-size: 12px; color: var(--muted)">快捷规则码</label>
               <input
@@ -1878,13 +1759,30 @@ onUnmounted(() => {
               />
             </div>
             <div>
-              <label style="font-size: 12px; color: var(--muted)">更新代数</label>
+              <label style="font-size: 12px; color: var(--muted)">代数</label>
+              <div v-if="editForm.id" style="display: flex; gap: 6px; margin-top: 4px">
+                <input
+                  v-model.number="editForm.meta.updateTime"
+                  type="number"
+                  min="1"
+                  class="kv-input kv-mono"
+                  style="min-width: 0; flex: 1"
+                />
+                <button
+                  type="button"
+                  class="kv-btn kv-btn-primary"
+                  style="padding: 6px 8px; flex-shrink: 0"
+                  @click="bumpEditUpdateTime"
+                >
+                  +1 轮换
+                </button>
+              </div>
               <input
-                v-model.number="editForm.meta.updateTime"
-                type="number"
-                min="1"
-                class="kv-input"
-                style="margin-top: 4px"
+                v-else
+                :value="editForm.meta.updateTime"
+                class="kv-input kv-mono"
+                style="margin-top: 4px; color: var(--muted)"
+                readonly
               />
             </div>
           </div>
