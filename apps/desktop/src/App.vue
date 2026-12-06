@@ -1,0 +1,1763 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
+import {
+  kvApi,
+  type AppLocalConfig,
+  type BootstrapPayload,
+  type HistoryEntry,
+  type ItemMeta,
+  type KnownVaultEntry,
+  type LegacyUserEntry,
+  type PasswordMode,
+  type VaultItemSummary,
+} from './api';
+
+type NavFilter = 'all' | 'fav' | 'derived' | 'custom' | 'trash' | 'history';
+type ViewMode = 'split' | 'table';
+type OnboardTab = 'create' | 'bind' | 'migrate';
+
+const stage = ref<'loading' | 'onboarding' | 'unlock' | 'main'>('loading');
+const onboardTab = ref<OnboardTab>('create');
+const viewMode = ref<ViewMode>('split');
+const navFilter = ref<NavFilter>('all');
+
+const activeVault = ref<KnownVaultEntry | null>(null);
+const knownVaults = ref<KnownVaultEntry[]>([]);
+const appConfig = ref<AppLocalConfig>({
+  activeVaultId: null,
+  knownVaults: [],
+  autoLockMinutes: 15,
+  clipboardClearSeconds: 30,
+  minimizeToTray: true,
+  allowedExtensionIds: [],
+});
+
+const items = ref<VaultItemSummary[]>([]);
+const historyList = ref<HistoryEntry[]>([]);
+const selectedId = ref<string | null>(null);
+const searchQuery = ref('');
+
+const unlockMasterPwd = ref('');
+const unlockError = ref('');
+
+const revealedPassword = ref<string | null>(null);
+const showEditModal = ref(false);
+const showSettingsModal = ref(false);
+const showVaultSwitcherModal = ref(false);
+
+const toastText = ref('');
+let toastTimer: ReturnType<typeof setTimeout> | null = null;
+const unlistenFns: UnlistenFn[] = [];
+
+// 引导向导表单状态
+const createForm = reactive({
+  vaultPath: '',
+  name: '个人密码库',
+  vaultSecret: '',
+  masterPassword: '',
+});
+
+const bindForm = reactive({
+  vaultPath: '',
+  name: '',
+  vaultSecret: '',
+});
+
+const migrateForm = reactive({
+  legacyPath: '',
+  legacyUsers: [] as LegacyUserEntry[],
+  username: '',
+  legacyConfigPassword: '',
+  masterPassword: '',
+  targetVaultPath: '',
+  vaultName: '',
+});
+
+// 新建/编辑弹窗表单状态
+const editForm = reactive<{
+  id: string | null;
+  mode: PasswordMode;
+  customPassword: string;
+  alpha: number;
+  digit: number;
+  spec: number;
+  meta: ItemMeta;
+}>({
+  id: null,
+  mode: 'derived',
+  customPassword: '',
+  alpha: 8,
+  digit: 1,
+  spec: 1,
+  meta: {
+    webName: '',
+    webAddr: '',
+    loginName: '',
+    passwordLength: '811',
+    allowSpec: '',
+    keyType: '',
+    updateTime: 1,
+    memo: '',
+    webIcon: '',
+    category: '',
+    favorite: false,
+  },
+});
+
+// 设置表单
+const settingsForm = reactive({
+  autoLockMinutes: 15,
+  clipboardClearSeconds: 30,
+  minimizeToTray: true,
+  extensionIdsText: '',
+});
+
+function notify(msg: string, ms = 2800) {
+  toastText.value = msg;
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    toastText.value = '';
+  }, ms);
+}
+
+function parseRuleToParts(code: string): { alpha: number; digit: number; spec: number } {
+  const digits = (code || '').replace(/\D/g, '');
+  if (digits.length === 3) {
+    return {
+      alpha: Number(digits[0]) || 8,
+      digit: Number(digits[1]) || 0,
+      spec: Number(digits[2]) || 0,
+    };
+  }
+  if (digits.length === 4) {
+    return {
+      alpha: Number(digits.slice(0, 2)) || 10,
+      digit: Number(digits[2]) || 0,
+      spec: Number(digits[3]) || 0,
+    };
+  }
+  return { alpha: 8, digit: 1, spec: 1 };
+}
+
+function applyBootstrap(boot: BootstrapPayload) {
+  stage.value = boot.stage;
+  activeVault.value = boot.activeVault;
+  knownVaults.value = boot.knownVaults;
+  appConfig.value = boot.config;
+  if (boot.notice) {
+    notify(boot.notice);
+  }
+}
+
+async function refreshVaultData() {
+  const all = await kvApi.listItems(true);
+  items.value = all;
+  if (!selectedId.value || !all.some((i) => i.id === selectedId.value)) {
+    const firstActive = all.find((i) => !i.isDeleted);
+    selectedId.value = firstActive?.id ?? null;
+  }
+  revealedPassword.value = null;
+  if (navFilter.value === 'history') {
+    historyList.value = await kvApi.getHistory(null, 50);
+  }
+}
+
+const activeItems = computed(() => items.value.filter((i) => !i.isDeleted));
+const trashItems = computed(() => items.value.filter((i) => i.isDeleted));
+
+const filteredItems = computed(() => {
+  const pool = navFilter.value === 'trash' ? trashItems.value : activeItems.value;
+  const q = searchQuery.value.trim().toLowerCase();
+  return pool.filter((it) => {
+    if (navFilter.value === 'fav' && !it.meta.favorite) return false;
+    if (navFilter.value === 'derived' && it.mode !== 'derived') return false;
+    if (navFilter.value === 'custom' && it.mode !== 'custom') return false;
+    if (!q) return true;
+    return (
+      it.meta.webName.toLowerCase().includes(q) ||
+      it.meta.webAddr.toLowerCase().includes(q) ||
+      it.meta.loginName.toLowerCase().includes(q) ||
+      it.meta.memo.toLowerCase().includes(q) ||
+      it.meta.category.toLowerCase().includes(q)
+    );
+  });
+});
+
+const selectedItem = computed(
+  () => items.value.find((i) => i.id === selectedId.value) || filteredItems.value[0] || null
+);
+
+const selectedRuleParts = computed(() =>
+  parseRuleToParts(selectedItem.value?.meta.passwordLength || '811')
+);
+
+async function selectNav(filter: NavFilter) {
+  navFilter.value = filter;
+  revealedPassword.value = null;
+  if (filter === 'history') {
+    historyList.value = await kvApi.getHistory(null, 60);
+  }
+}
+
+function selectRow(item: VaultItemSummary) {
+  selectedId.value = item.id;
+  revealedPassword.value = null;
+}
+
+// --- 文件对话框辅助 ---
+async function pickSaveVaultPath(target: 'create' | 'migrate') {
+  const path = await saveDialog({
+    title: '选择云盘同步目录保存单文件保险库 (.keyvault.db)',
+    defaultPath: 'personal.keyvault.db',
+    filters: [{ name: 'KeyVault 2.0 保险库', extensions: ['db'] }],
+  });
+  if (typeof path === 'string') {
+    if (target === 'create') createForm.vaultPath = path;
+    else migrateForm.targetVaultPath = path;
+  }
+}
+
+async function pickOpenVaultPath() {
+  const path = await openDialog({
+    title: '选择已有的 KeyVault 2.0 保险库文件 (.keyvault.db)',
+    multiple: false,
+    filters: [{ name: 'KeyVault 数据库', extensions: ['db'] }],
+  });
+  if (typeof path === 'string') {
+    bindForm.vaultPath = path;
+  }
+}
+
+async function pickLegacyDbPath() {
+  const path = await openDialog({
+    title: '选择旧版 users.db 或旧版个人库 .db 文件（只读不修改原文件）',
+    multiple: false,
+    filters: [{ name: '旧版 SQLite 数据库', extensions: ['db'] }],
+  });
+  if (typeof path === 'string') {
+    migrateForm.legacyPath = path;
+    try {
+      const users = await kvApi.scanLegacyUsers(path);
+      migrateForm.legacyUsers = users;
+      if (users.length > 0) {
+        migrateForm.username = users[0].username;
+      }
+    } catch {
+      migrateForm.legacyUsers = [];
+    }
+  }
+}
+
+// --- 创建 / 绑定 / 迁移 / 解锁 ---
+async function submitCreateVault() {
+  try {
+    const boot = await kvApi.createNewVault(
+      createForm.vaultPath,
+      createForm.name,
+      createForm.vaultSecret,
+      createForm.masterPassword
+    );
+    createForm.vaultSecret = '';
+    createForm.masterPassword = '';
+    showVaultSwitcherModal.value = false;
+    applyBootstrap(boot);
+    if (boot.stage === 'main') await refreshVaultData();
+  } catch (err) {
+    notify(String(err), 4000);
+  }
+}
+
+async function submitBindVault() {
+  try {
+    const boot = await kvApi.bindExistingVault(
+      bindForm.vaultPath,
+      bindForm.name || undefined,
+      bindForm.vaultSecret || undefined
+    );
+    bindForm.vaultSecret = '';
+    showVaultSwitcherModal.value = false;
+    applyBootstrap(boot);
+    if (boot.stage === 'main') await refreshVaultData();
+  } catch (err) {
+    notify(String(err), 4000);
+  }
+}
+
+async function submitMigrateLegacy() {
+  try {
+    const [boot] = await kvApi.migrateLegacyDb({
+      legacyPath: migrateForm.legacyPath,
+      username: migrateForm.username || undefined,
+      legacyConfigPassword: migrateForm.legacyConfigPassword,
+      masterPassword: migrateForm.masterPassword,
+      targetVaultPath: migrateForm.targetVaultPath,
+      vaultName: migrateForm.vaultName || undefined,
+    });
+    migrateForm.legacyConfigPassword = '';
+    migrateForm.masterPassword = '';
+    showVaultSwitcherModal.value = false;
+    applyBootstrap(boot);
+    if (boot.stage === 'main') await refreshVaultData();
+  } catch (err) {
+    notify(String(err), 4500);
+  }
+}
+
+async function submitUnlock() {
+  unlockError.value = '';
+  try {
+    const boot = await kvApi.unlockVault(unlockMasterPwd.value);
+    unlockMasterPwd.value = '';
+    applyBootstrap(boot);
+    await refreshVaultData();
+  } catch (err) {
+    unlockError.value = String(err);
+  }
+}
+
+async function handleLock() {
+  revealedPassword.value = null;
+  const boot = await kvApi.lockVault();
+  applyBootstrap(boot);
+}
+
+async function handleSwitchKnownVault(vaultId: string) {
+  try {
+    const boot = await kvApi.switchKnownVault(vaultId);
+    showVaultSwitcherModal.value = false;
+    applyBootstrap(boot);
+    if (boot.stage === 'main') await refreshVaultData();
+  } catch (err) {
+    notify(String(err));
+  }
+}
+
+// --- 密码查看、复制、参数微调、轮换 ---
+async function toggleRevealPassword(item: VaultItemSummary) {
+  if (revealedPassword.value !== null) {
+    revealedPassword.value = null;
+    return;
+  }
+  try {
+    revealedPassword.value = await kvApi.revealItemPassword(item.id);
+  } catch (err) {
+    notify(String(err));
+  }
+}
+
+async function handleCopyPassword(item: VaultItemSummary) {
+  try {
+    const clearSecs = await kvApi.copyItemPassword(item.id);
+    notify(
+      clearSecs > 0
+        ? `已复制「${item.meta.webName}」密码 · ${clearSecs}秒后自动清空剪贴板`
+        : `已复制「${item.meta.webName}」密码`
+    );
+  } catch (err) {
+    notify(String(err));
+  }
+}
+
+async function handleCopyLoginName(loginName: string) {
+  await kvApi.copyPlainText(loginName);
+  notify(`已复制账号：${loginName}`);
+}
+
+async function adjustSelectedRule(part: 'alpha' | 'digit' | 'spec', delta: number) {
+  const cur = selectedItem.value;
+  if (!cur || cur.mode !== 'derived') return;
+  const p = { ...selectedRuleParts.value };
+  if (part === 'alpha') p.alpha = Math.min(32, Math.max(4, p.alpha + delta));
+  if (part === 'digit') p.digit = Math.min(9, Math.max(0, p.digit + delta));
+  if (part === 'spec') p.spec = Math.min(9, Math.max(0, p.spec + delta));
+
+  const nextMeta: ItemMeta = {
+    ...cur.meta,
+    passwordLength: `${p.alpha}${p.digit}${p.spec}`,
+  };
+  try {
+    const saved = await kvApi.saveDerivedItem(cur.id, nextMeta);
+    await refreshVaultData();
+    selectedId.value = saved.id;
+    if (revealedPassword.value !== null) {
+      revealedPassword.value = await kvApi.revealItemPassword(saved.id);
+    }
+  } catch (err) {
+    notify(String(err));
+  }
+}
+
+async function updateSelectedRawCode(code: string) {
+  const cur = selectedItem.value;
+  if (!cur || cur.mode !== 'derived') return;
+  const clean = code.replace(/\D/g, '');
+  if (clean.length !== 3 && clean.length !== 4) {
+    notify('快捷规则码需为 3 位（如 811）或 4 位（如 1222）数字');
+    return;
+  }
+  try {
+    const saved = await kvApi.saveDerivedItem(cur.id, {
+      ...cur.meta,
+      passwordLength: clean,
+    });
+    await refreshVaultData();
+    selectedId.value = saved.id;
+  } catch (err) {
+    notify(String(err));
+  }
+}
+
+async function toggleFavorite(item: VaultItemSummary) {
+  try {
+    const nextMeta = { ...item.meta, favorite: !item.meta.favorite };
+    if (item.mode === 'derived') {
+      await kvApi.saveDerivedItem(item.id, nextMeta);
+    } else {
+      await kvApi.saveCustomItem(item.id, nextMeta);
+    }
+    await refreshVaultData();
+  } catch (err) {
+    notify(String(err));
+  }
+}
+
+async function handleRotate(item: VaultItemSummary) {
+  try {
+    const updated = await kvApi.rotateItem(item.id);
+    await refreshVaultData();
+    selectedId.value = updated.id;
+    notify(`已轮换至第 ${updated.meta.updateTime} 代新密码（旧代数已存入历史快照）`);
+  } catch (err) {
+    notify(String(err));
+  }
+}
+
+async function handleDelete(item: VaultItemSummary) {
+  try {
+    await kvApi.deleteItem(item.id);
+    await refreshVaultData();
+    notify(`「${item.meta.webName}」已移入回收站`);
+  } catch (err) {
+    notify(String(err));
+  }
+}
+
+async function handleRestore(item: VaultItemSummary) {
+  try {
+    const restored = await kvApi.restoreItem(item.id);
+    await refreshVaultData();
+    selectedId.value = restored.id;
+    notify(`「${restored.meta.webName}」已从回收站恢复`);
+  } catch (err) {
+    notify(String(err));
+  }
+}
+
+async function handleRollback(entry: HistoryEntry) {
+  try {
+    const rolled = await kvApi.rollbackHistory(entry.historyId);
+    await refreshVaultData();
+    navFilter.value = 'all';
+    selectedId.value = rolled.id;
+    notify(`已回滚恢复「${rolled.meta.webName}」至历史快照状态`);
+  } catch (err) {
+    notify(String(err));
+  }
+}
+
+// --- 新建 / 编辑弹窗 ---
+function openCreateItemModal() {
+  editForm.id = null;
+  editForm.mode = 'derived';
+  editForm.customPassword = '';
+  editForm.alpha = 8;
+  editForm.digit = 1;
+  editForm.spec = 1;
+  editForm.meta = {
+    webName: '',
+    webAddr: '',
+    loginName: '',
+    passwordLength: '811',
+    allowSpec: '',
+    keyType: '',
+    updateTime: 1,
+    memo: '',
+    webIcon: '',
+    category: '',
+    favorite: false,
+  };
+  showEditModal.value = true;
+}
+
+function openEditItemModal(item: VaultItemSummary) {
+  const parts = parseRuleToParts(item.meta.passwordLength);
+  editForm.id = item.id;
+  editForm.mode = item.mode;
+  editForm.customPassword = '';
+  editForm.alpha = parts.alpha;
+  editForm.digit = parts.digit;
+  editForm.spec = parts.spec;
+  editForm.meta = { ...item.meta };
+  showEditModal.value = true;
+}
+
+function syncEditRuleFromParts() {
+  editForm.meta.passwordLength = `${editForm.alpha}${editForm.digit}${editForm.spec}`;
+}
+
+async function submitSaveItem() {
+  try {
+    let saved: VaultItemSummary;
+    if (editForm.mode === 'derived') {
+      saved = await kvApi.saveDerivedItem(editForm.id, editForm.meta);
+    } else {
+      saved = await kvApi.saveCustomItem(
+        editForm.id,
+        editForm.meta,
+        editForm.customPassword || undefined
+      );
+    }
+    editForm.customPassword = '';
+    showEditModal.value = false;
+    await refreshVaultData();
+    selectedId.value = saved.id;
+    notify('保存成功');
+  } catch (err) {
+    notify(String(err), 4000);
+  }
+}
+
+// --- JSON 导入导出、浏览器绑定、设置 ---
+async function handleImportJson() {
+  const file = await openDialog({
+    title: '选择兼容 demo.json 的 JSON 文件导入',
+    multiple: false,
+    filters: [{ name: 'JSON 文件', extensions: ['json'] }],
+  });
+  if (typeof file === 'string') {
+    try {
+      const count = await kvApi.importJsonFile(file);
+      await refreshVaultData();
+      notify(`成功导入 ${count} 条记录`);
+    } catch (err) {
+      notify(String(err), 4000);
+    }
+  }
+}
+
+async function handleExportJson() {
+  const file = await saveDialog({
+    title: '导出脱敏站点元数据 JSON（不含任何密码明文）',
+    defaultPath: `keyvault_export_${new Date().toISOString().slice(0, 10)}.json`,
+    filters: [{ name: 'JSON 文件', extensions: ['json'] }],
+  });
+  if (typeof file === 'string') {
+    try {
+      const count = await kvApi.exportJsonFile(file);
+      notify(`成功导出 ${count} 条记录`);
+    } catch (err) {
+      notify(String(err), 4000);
+    }
+  }
+}
+
+async function handleBindBrowsers() {
+  try {
+    await kvApi.bindBrowserExtensions();
+    notify('✓ 已成功向当前用户 Chrome 与 Edge 注册自动填充宿主！');
+  } catch (err) {
+    notify(String(err), 4500);
+  }
+}
+
+function openSettings() {
+  settingsForm.autoLockMinutes = appConfig.value.autoLockMinutes;
+  settingsForm.clipboardClearSeconds = appConfig.value.clipboardClearSeconds;
+  settingsForm.minimizeToTray = appConfig.value.minimizeToTray;
+  settingsForm.extensionIdsText = appConfig.value.allowedExtensionIds.join('\n');
+  showSettingsModal.value = true;
+}
+
+async function submitSettings() {
+  try {
+    const ids = settingsForm.extensionIdsText
+      .split(/[\n,]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    appConfig.value = await kvApi.updateSettings({
+      autoLockMinutes: Number(settingsForm.autoLockMinutes) || 0,
+      clipboardClearSeconds: Number(settingsForm.clipboardClearSeconds) || 0,
+      minimizeToTray: settingsForm.minimizeToTray,
+      allowedExtensionIds: ids,
+    });
+    showSettingsModal.value = false;
+    notify('安全设置已保存');
+  } catch (err) {
+    notify(String(err));
+  }
+}
+
+async function handleClearClipboard() {
+  await kvApi.clearClipboardNow();
+  notify('剪贴板已立即清空');
+}
+
+onMounted(async () => {
+  try {
+    const boot = await kvApi.bootstrap();
+    applyBootstrap(boot);
+    if (boot.stage === 'main') {
+      await refreshVaultData();
+    }
+  } catch (err) {
+    stage.value = 'onboarding';
+    notify(String(err));
+  }
+
+  unlistenFns.push(
+    await listen('vault://auto-locked', async () => {
+      revealedPassword.value = null;
+      const boot = await kvApi.bootstrap();
+      applyBootstrap(boot);
+      notify('保险库已自动锁定并擦除内存中的主密码');
+    })
+  );
+
+  unlistenFns.push(
+    await listen('vault://clipboard-cleared', () => {
+      notify('⏱️ 剪贴板中的密码已到期自动清空');
+    })
+  );
+});
+
+onUnmounted(() => {
+  for (const fn of unlistenFns) fn();
+});
+</script>
+
+<template>
+  <!-- 全局 Toast -->
+  <div v-if="toastText" class="kv-toast">{{ toastText }}</div>
+
+  <!-- 1. 首次使用 / 绑定或旧库迁移向导 -->
+  <div v-if="stage === 'onboarding'" class="kv-center-screen">
+    <div class="kv-card-modal">
+      <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 18px">
+        <div
+          style="
+            width: 40px;
+            height: 40px;
+            border-radius: 10px;
+            background: var(--primary);
+            color: #fff;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-weight: 700;
+          "
+        >
+          KV
+        </div>
+        <div>
+          <h2 style="font-size: 18px; font-weight: 700">欢迎使用 KeyVault 2.0</h2>
+          <p style="color: var(--muted); font-size: 12px">
+            单文件云盘同步保险库 · 系统密钥环托管 · 日常仅需输入 1 个主密码
+          </p>
+        </div>
+      </div>
+
+      <div class="kv-seg" style="width: 100%; margin-bottom: 18px">
+        <button
+          :class="{ active: onboardTab === 'create' }"
+          style="flex: 1"
+          @click="onboardTab = 'create'"
+        >
+          创建新保险库
+        </button>
+        <button
+          :class="{ active: onboardTab === 'bind' }"
+          style="flex: 1"
+          @click="onboardTab = 'bind'"
+        >
+          打开云盘已有库
+        </button>
+        <button
+          :class="{ active: onboardTab === 'migrate' }"
+          style="flex: 1"
+          @click="onboardTab = 'migrate'"
+        >
+          迁移旧版数据库
+        </button>
+      </div>
+
+      <!-- 创建新库 -->
+      <form
+        v-if="onboardTab === 'create'"
+        style="display: flex; flex-direction: column; gap: 12px"
+        @submit.prevent="submitCreateVault"
+      >
+        <div>
+          <label style="font-size: 12px; color: var(--muted)">云盘保存路径 (.keyvault.db)</label>
+          <div style="display: flex; gap: 8px; margin-top: 4px">
+            <input
+              v-model="createForm.vaultPath"
+              class="kv-input"
+              placeholder="选择云盘同步目录路径..."
+              required
+            />
+            <button type="button" class="kv-btn" @click="pickSaveVaultPath('create')">浏览</button>
+          </div>
+        </div>
+        <div>
+          <label style="font-size: 12px; color: var(--muted)">显示名称</label>
+          <input v-model="createForm.name" class="kv-input" style="margin-top: 4px" required />
+        </div>
+        <div>
+          <label style="font-size: 12px; color: var(--muted)">
+            保险库密钥（自动加密托管至本机系统密钥环，日常免输）
+          </label>
+          <input
+            v-model="createForm.vaultSecret"
+            type="password"
+            class="kv-input"
+            style="margin-top: 4px"
+            placeholder="用于加密云盘数据库站点列表"
+            required
+          />
+        </div>
+        <div>
+          <label style="font-size: 12px; color: var(--muted)">
+            主密码 Master Password（永不落盘，实时计算各站密码）
+          </label>
+          <input
+            v-model="createForm.masterPassword"
+            type="password"
+            class="kv-input"
+            style="margin-top: 4px"
+            placeholder="日常解锁唯一需要输入的密码"
+            required
+          />
+        </div>
+        <button type="submit" class="kv-btn kv-btn-primary" style="padding: 10px; margin-top: 4px">
+          创建并进入保险库
+        </button>
+      </form>
+
+      <!-- 绑定云盘已有新库 -->
+      <form
+        v-else-if="onboardTab === 'bind'"
+        style="display: flex; flex-direction: column; gap: 12px"
+        @submit.prevent="submitBindVault"
+      >
+        <div>
+          <label style="font-size: 12px; color: var(--muted)">选择云盘中的 .keyvault.db 文件</label>
+          <div style="display: flex; gap: 8px; margin-top: 4px">
+            <input v-model="bindForm.vaultPath" class="kv-input" required />
+            <button type="button" class="kv-btn" @click="pickOpenVaultPath">浏览</button>
+          </div>
+        </div>
+        <div>
+          <label style="font-size: 12px; color: var(--muted)">
+            该库的保险库密钥（仅首次在新电脑绑定时输入 1 次，存入系统密钥环）
+          </label>
+          <input
+            v-model="bindForm.vaultSecret"
+            type="password"
+            class="kv-input"
+            style="margin-top: 4px"
+            placeholder="若本机密钥环已存有可留空"
+          />
+        </div>
+        <button type="submit" class="kv-btn kv-btn-primary" style="padding: 10px; margin-top: 4px">
+          绑定此保险库
+        </button>
+      </form>
+
+      <!-- 平滑迁移旧版 v1 数据库 -->
+      <form
+        v-else
+        style="display: flex; flex-direction: column; gap: 11px"
+        @submit.prevent="submitMigrateLegacy"
+      >
+        <div>
+          <label style="font-size: 12px; color: var(--muted)">
+            旧版 users.db 或旧版个人库 .db（全程只读，绝不修改原文件）
+          </label>
+          <div style="display: flex; gap: 8px; margin-top: 4px">
+            <input v-model="migrateForm.legacyPath" class="kv-input" required />
+            <button type="button" class="kv-btn" @click="pickLegacyDbPath">选择旧库</button>
+          </div>
+        </div>
+        <div v-if="migrateForm.legacyUsers.length > 0">
+          <label style="font-size: 12px; color: var(--muted)">选择要迁移的旧版用户名</label>
+          <select v-model="migrateForm.username" class="kv-input" style="margin-top: 4px">
+            <option v-for="u in migrateForm.legacyUsers" :key="u.id" :value="u.username">
+              {{ u.username }} ({{ u.dbPath }})
+            </option>
+          </select>
+        </div>
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px">
+          <div>
+            <label style="font-size: 12px; color: var(--muted)">原配置文件密码</label>
+            <input
+              v-model="migrateForm.legacyConfigPassword"
+              type="password"
+              class="kv-input"
+              style="margin-top: 4px"
+              required
+            />
+          </div>
+          <div>
+            <label style="font-size: 12px; color: var(--muted)">原主密码（保持各站密码不变）</label>
+            <input
+              v-model="migrateForm.masterPassword"
+              type="password"
+              class="kv-input"
+              style="margin-top: 4px"
+              required
+            />
+          </div>
+        </div>
+        <div>
+          <label style="font-size: 12px; color: var(--muted)">迁移生成的新单文件库保存路径</label>
+          <div style="display: flex; gap: 8px; margin-top: 4px">
+            <input v-model="migrateForm.targetVaultPath" class="kv-input" required />
+            <button type="button" class="kv-btn" @click="pickSaveVaultPath('migrate')">浏览</button>
+          </div>
+        </div>
+        <button type="submit" class="kv-btn kv-btn-primary" style="padding: 10px; margin-top: 4px">
+          一键平滑升级并托管至系统密钥环
+        </button>
+      </form>
+    </div>
+  </div>
+
+  <!-- 2. 日常极简「单主密码」解锁页 -->
+  <div v-else-if="stage === 'unlock'" class="kv-center-screen">
+    <div class="kv-card-modal" style="max-width: 430px">
+      <div style="text-align: center; margin-bottom: 20px">
+        <div
+          style="
+            width: 46px;
+            height: 46px;
+            border-radius: 12px;
+            background: var(--primary);
+            color: #fff;
+            margin: 0 auto 10px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-weight: 700;
+            font-size: 16px;
+          "
+        >
+          KV
+        </div>
+        <h2 style="font-size: 18px; font-weight: 700">解锁 KeyVault</h2>
+        <p style="font-size: 12px; color: var(--muted); margin-top: 4px">
+          系统密钥环已就绪 · 仅需输入主密码
+        </p>
+      </div>
+
+      <div
+        style="
+          padding: 10px 12px;
+          border-radius: 10px;
+          background: var(--bg);
+          border: 1px solid var(--border);
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          margin-bottom: 16px;
+        "
+      >
+        <div style="min-width: 0">
+          <div style="font-weight: 600; font-size: 13px">
+            ☁️ {{ activeVault?.name || '默认保险库' }}
+          </div>
+          <div
+            class="kv-mono"
+            style="
+              font-size: 11px;
+              color: var(--muted);
+              white-space: nowrap;
+              overflow: hidden;
+              text-overflow: ellipsis;
+              max-width: 260px;
+            "
+          >
+            {{ activeVault?.path }}
+          </div>
+        </div>
+        <button class="kv-btn" type="button" @click="stage = 'onboarding'">切换/添加库</button>
+      </div>
+
+      <form style="display: flex; flex-direction: column; gap: 12px" @submit.prevent="submitUnlock">
+        <div
+          v-if="unlockError"
+          style="
+            padding: 9px 11px;
+            border-radius: 8px;
+            background: rgba(217, 45, 32, 0.12);
+            color: var(--danger);
+            font-size: 12px;
+          "
+        >
+          {{ unlockError }}
+        </div>
+        <div>
+          <div style="display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 5px">
+            <span style="font-weight: 600">主密码 (Master Password)</span>
+            <span style="color: var(--muted)">纯内存态 · 永不落盘</span>
+          </div>
+          <input
+            v-model="unlockMasterPwd"
+            type="password"
+            class="kv-input"
+            placeholder="输入主密码以验证指纹并解锁..."
+            autofocus
+            required
+          />
+        </div>
+        <button type="submit" class="kv-btn kv-btn-primary" style="padding: 10px">
+          解锁进入保险库
+        </button>
+      </form>
+    </div>
+  </div>
+
+  <!-- 3. 已解锁主界面（现代三栏视图 + 高密度表格双视图） -->
+  <div v-else-if="stage === 'main'" class="kv-shell">
+    <header class="kv-topbar">
+      <div class="kv-topbar-left">
+        <button class="kv-btn" type="button" @click="showVaultSwitcherModal = true">
+          🟢 {{ activeVault?.name || '当前保险库' }} ▾
+        </button>
+      </div>
+
+      <div class="kv-topbar-right">
+        <div class="kv-seg">
+          <button :class="{ active: viewMode === 'split' }" @click="viewMode = 'split'">
+            三栏详情视图
+          </button>
+          <button :class="{ active: viewMode === 'table' }" @click="viewMode = 'table'">
+            高密度表格视图
+          </button>
+        </div>
+        <button class="kv-btn kv-btn-primary" type="button" @click="openCreateItemModal">
+          + 新建记录
+        </button>
+        <button class="kv-btn" type="button" @click="openSettings">⚙️ 设置</button>
+        <button class="kv-btn" type="button" @click="handleLock">🔒 锁定</button>
+      </div>
+    </header>
+
+    <div class="kv-workspace">
+      <!-- 左侧导航栏 -->
+      <aside class="kv-sidebar">
+        <div>
+          <div class="kv-nav-group-title">密码分类视图</div>
+          <button
+            class="kv-nav-btn"
+            :class="{ active: navFilter === 'all' }"
+            @click="selectNav('all')"
+          >
+            <span>🗂️ 全部有效记录</span>
+            <span class="kv-mono">{{ activeItems.length }}</span>
+          </button>
+          <button
+            class="kv-nav-btn"
+            :class="{ active: navFilter === 'fav' }"
+            @click="selectNav('fav')"
+          >
+            <span>⭐ 常用星标</span>
+            <span class="kv-mono">{{ activeItems.filter((i) => i.meta.favorite).length }}</span>
+          </button>
+          <button
+            class="kv-nav-btn"
+            :class="{ active: navFilter === 'derived' }"
+            @click="selectNav('derived')"
+          >
+            <span>⚡ KeyMaster 派生</span>
+            <span class="kv-mono">{{ activeItems.filter((i) => i.mode === 'derived').length }}</span>
+          </button>
+          <button
+            class="kv-nav-btn"
+            :class="{ active: navFilter === 'custom' }"
+            @click="selectNav('custom')"
+          >
+            <span>🔐 自定义固定密码</span>
+            <span class="kv-mono">{{ activeItems.filter((i) => i.mode === 'custom').length }}</span>
+          </button>
+
+          <div class="kv-nav-group-title" style="margin-top: 14px">安全防护与同步</div>
+          <button
+            class="kv-nav-btn"
+            :class="{ active: navFilter === 'history' }"
+            @click="selectNav('history')"
+          >
+            <span>🕒 历史变更快照</span>
+          </button>
+          <button
+            class="kv-nav-btn"
+            :class="{ active: navFilter === 'trash' }"
+            @click="selectNav('trash')"
+          >
+            <span>🗑️ 回收站</span>
+            <span class="kv-mono">{{ trashItems.length }}</span>
+          </button>
+          <button class="kv-nav-btn" @click="handleImportJson">
+            <span>📥 导入 JSON (demo.json)</span>
+          </button>
+          <button class="kv-nav-btn" @click="handleExportJson">
+            <span>📤 导出元数据 JSON</span>
+          </button>
+          <button class="kv-nav-btn" @click="handleBindBrowsers">
+            <span>🌐 一键绑定 Chrome/Edge</span>
+          </button>
+          <button class="kv-nav-btn" @click="handleClearClipboard">
+            <span>🧹 立即清空剪贴板</span>
+          </button>
+        </div>
+
+        <div
+          style="
+            padding: 10px;
+            border-radius: 10px;
+            background: var(--bg);
+            border: 1px solid var(--border);
+            font-size: 11px;
+            color: var(--muted);
+          "
+        >
+          <div>自动锁定：{{ appConfig.autoLockMinutes }} 分钟空闲</div>
+          <div style="margin-top: 3px">剪贴板清理：{{ appConfig.clipboardClearSeconds }} 秒</div>
+          <div style="margin-top: 3px">MCP 状态：密码零暴露已启用</div>
+        </div>
+      </aside>
+
+      <!-- 历史变更回滚专页 -->
+      <div v-if="navFilter === 'history'" class="kv-table-main">
+        <div style="padding: 14px 18px; border-bottom: 1px solid var(--border)">
+          <h3 style="font-size: 15px; font-weight: 700">历史变更快照（含桌面端与 MCP 修改记录）</h3>
+          <p style="font-size: 12px; color: var(--muted); margin-top: 2px">
+            每次修改规则、轮换代数或删除记录前均会自动备份快照，可随时一键回滚恢复。
+          </p>
+        </div>
+        <div class="kv-table-scroll">
+          <table class="kv-table">
+            <thead>
+              <tr>
+                <th>时间</th>
+                <th>来源</th>
+                <th>动作</th>
+                <th>网站名称</th>
+                <th>快照登录名</th>
+                <th>快照规则 / 代数</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="h in historyList" :key="h.historyId">
+                <td class="kv-mono">{{ h.recordedAt.slice(0, 19).replace('T', ' ') }}</td>
+                <td><span class="kv-badge">{{ h.source }}</span></td>
+                <td>{{ h.action }}</td>
+                <td style="font-weight: 600">{{ h.meta.webName }}</td>
+                <td class="kv-mono">{{ h.meta.loginName }}</td>
+                <td class="kv-mono">
+                  {{ h.mode === 'derived' ? `${h.meta.passwordLength} · 第${h.meta.updateTime}代` : '固定密码' }}
+                </td>
+                <td>
+                  <button class="kv-btn" @click="handleRollback(h)">↩ 回滚到此版本</button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- 主视图 A：现代三栏详情布局 -->
+      <div v-else-if="viewMode === 'split'" class="kv-split-main">
+        <div class="kv-list-col">
+          <div class="kv-list-search">
+            <input
+              v-model="searchQuery"
+              class="kv-input"
+              type="search"
+              placeholder="搜索网站名称、域名、账号或备注..."
+            />
+          </div>
+          <div class="kv-list-scroll">
+            <div
+              v-for="it in filteredItems"
+              :key="it.id"
+              class="kv-list-row"
+              :class="{ active: selectedItem?.id === it.id }"
+              @click="selectRow(it)"
+            >
+              <div style="min-width: 0">
+                <div style="font-weight: 600; display: flex; align-items: center; gap: 6px">
+                  <span
+                    style="
+                      white-space: nowrap;
+                      overflow: hidden;
+                      text-overflow: ellipsis;
+                      max-width: 180px;
+                    "
+                  >
+                    {{ it.meta.webName }}
+                  </span>
+                  <span v-if="it.meta.favorite">⭐</span>
+                </div>
+                <div
+                  class="kv-mono"
+                  style="
+                    font-size: 11px;
+                    color: var(--muted);
+                    margin-top: 2px;
+                    white-space: nowrap;
+                    overflow: hidden;
+                    text-overflow: ellipsis;
+                  "
+                >
+                  {{ it.meta.loginName }} · {{ it.meta.webAddr }}
+                </div>
+              </div>
+              <div style="display: flex; align-items: center; gap: 6px; flex-shrink: 0">
+                <span class="kv-badge kv-mono">
+                  {{ it.mode === 'derived' ? it.meta.passwordLength : '固定' }}
+                </span>
+                <button
+                  v-if="!it.isDeleted"
+                  class="kv-btn"
+                  style="padding: 4px 8px"
+                  @click.stop="handleCopyPassword(it)"
+                >
+                  复制
+                </button>
+              </div>
+            </div>
+            <div
+              v-if="filteredItems.length === 0"
+              style="padding: 32px 16px; text-align: center; color: var(--muted)"
+            >
+              当前筛选条件下暂无记录
+            </div>
+          </div>
+        </div>
+
+        <div class="kv-detail-col">
+          <div v-if="selectedItem" style="display: flex; flex-direction: column; gap: 18px">
+            <div
+              style="
+                display: flex;
+                align-items: flex-start;
+                justify-content: space-between;
+                gap: 12px;
+                padding-bottom: 14px;
+                border-bottom: 1px solid var(--border);
+              "
+            >
+              <div>
+                <div style="display: flex; align-items: center; gap: 8px">
+                  <h2 style="font-size: 18px; font-weight: 700">{{ selectedItem.meta.webName }}</h2>
+                  <span class="kv-badge">
+                    {{
+                      selectedItem.mode === 'derived'
+                        ? '⚡ KeyMaster 实时派生 (零落盘)'
+                        : '🔐 自定义固定密码 (主密码独立加密)'
+                    }}
+                  </span>
+                </div>
+                <a
+                  href="#"
+                  class="kv-mono"
+                  style="color: var(--primary); font-size: 12px; display: inline-block; margin-top: 4px"
+                  @click.prevent="kvApi.openExternalUrl(selectedItem.meta.webAddr)"
+                >
+                  {{ selectedItem.meta.webAddr }} ↗
+                </a>
+              </div>
+
+              <div style="display: flex; gap: 6px">
+                <template v-if="!selectedItem.isDeleted">
+                  <button class="kv-btn" @click="toggleFavorite(selectedItem)">
+                    {{ selectedItem.meta.favorite ? '★ 已星标' : '☆ 星标' }}
+                  </button>
+                  <button class="kv-btn" @click="openEditItemModal(selectedItem)">编辑</button>
+                  <button class="kv-btn kv-btn-danger" @click="handleDelete(selectedItem)">
+                    删除
+                  </button>
+                </template>
+                <template v-else>
+                  <button class="kv-btn kv-btn-primary" @click="handleRestore(selectedItem)">
+                    从回收站恢复
+                  </button>
+                </template>
+              </div>
+            </div>
+
+            <!-- 账号与密码复制卡片 -->
+            <div
+              style="
+                border: 1px solid var(--border);
+                border-radius: 12px;
+                background: var(--bg);
+                overflow: hidden;
+              "
+            >
+              <div
+                style="
+                  padding: 12px 14px;
+                  border-bottom: 1px solid var(--border);
+                  display: flex;
+                  align-items: center;
+                  justify-content: space-between;
+                "
+              >
+                <div>
+                  <div style="font-size: 11px; color: var(--muted)">登录名 / 用户名</div>
+                  <div class="kv-mono" style="font-size: 13px; font-weight: 600; margin-top: 3px">
+                    {{ selectedItem.meta.loginName }}
+                  </div>
+                </div>
+                <button class="kv-btn" @click="handleCopyLoginName(selectedItem.meta.loginName)">
+                  复制账号
+                </button>
+              </div>
+
+              <div
+                v-if="!selectedItem.isDeleted"
+                style="
+                  padding: 12px 14px;
+                  display: flex;
+                  align-items: center;
+                  justify-content: space-between;
+                "
+              >
+                <div>
+                  <div style="font-size: 11px; color: var(--muted)">
+                    {{
+                      selectedItem.mode === 'derived'
+                        ? `实时派生密码（第 ${selectedItem.meta.updateTime} 代）`
+                        : '主密码解密后的固定密码'
+                    }}
+                  </div>
+                  <div
+                    class="kv-mono"
+                    style="font-size: 15px; font-weight: 700; margin-top: 3px; letter-spacing: 0.6px"
+                  >
+                    {{ revealedPassword ?? '••••••••••••' }}
+                  </div>
+                </div>
+                <div style="display: flex; gap: 6px">
+                  <button class="kv-btn" @click="toggleRevealPassword(selectedItem)">
+                    {{ revealedPassword !== null ? '隐藏' : '显示' }}
+                  </button>
+                  <button class="kv-btn kv-btn-primary" @click="handleCopyPassword(selectedItem)">
+                    复制密码
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <!-- KeyMaster 专属规则可视化调节面板 -->
+            <div
+              v-if="selectedItem.mode === 'derived' && !selectedItem.isDeleted"
+              style="
+                border: 1px solid var(--border);
+                border-radius: 12px;
+                padding: 14px 16px;
+                display: flex;
+                flex-direction: column;
+                gap: 12px;
+              "
+            >
+              <div style="display: flex; align-items: center; justify-content: space-between">
+                <span style="font-weight: 700; font-size: 12px">KeyMaster 规则可视化调节</span>
+                <div style="display: flex; align-items: center; gap: 6px; font-size: 12px">
+                  <span style="color: var(--muted)">快捷规则码:</span>
+                  <input
+                    :value="selectedItem.meta.passwordLength"
+                    class="kv-input kv-mono"
+                    style="width: 72px; padding: 4px 8px; text-align: center"
+                    @change="
+                      updateSelectedRawCode(($event.target as HTMLInputElement).value)
+                    "
+                  />
+                </div>
+              </div>
+
+              <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px">
+                <div
+                  style="
+                    padding: 10px;
+                    border-radius: 9px;
+                    background: var(--bg);
+                    border: 1px solid var(--border);
+                    display: flex;
+                    align-items: center;
+                    justify-content: space-between;
+                  "
+                >
+                  <span>字母 <strong class="kv-mono">{{ selectedRuleParts.alpha }}</strong></span>
+                  <span style="display: flex; gap: 4px">
+                    <button class="kv-btn" style="padding: 2px 8px" @click="adjustSelectedRule('alpha', -1)">-</button>
+                    <button class="kv-btn" style="padding: 2px 8px" @click="adjustSelectedRule('alpha', 1)">+</button>
+                  </span>
+                </div>
+                <div
+                  style="
+                    padding: 10px;
+                    border-radius: 9px;
+                    background: var(--bg);
+                    border: 1px solid var(--border);
+                    display: flex;
+                    align-items: center;
+                    justify-content: space-between;
+                  "
+                >
+                  <span>数字 <strong class="kv-mono">{{ selectedRuleParts.digit }}</strong></span>
+                  <span style="display: flex; gap: 4px">
+                    <button class="kv-btn" style="padding: 2px 8px" @click="adjustSelectedRule('digit', -1)">-</button>
+                    <button class="kv-btn" style="padding: 2px 8px" @click="adjustSelectedRule('digit', 1)">+</button>
+                  </span>
+                </div>
+                <div
+                  style="
+                    padding: 10px;
+                    border-radius: 9px;
+                    background: var(--bg);
+                    border: 1px solid var(--border);
+                    display: flex;
+                    align-items: center;
+                    justify-content: space-between;
+                  "
+                >
+                  <span>符号 <strong class="kv-mono">{{ selectedRuleParts.spec }}</strong></span>
+                  <span style="display: flex; gap: 4px">
+                    <button class="kv-btn" style="padding: 2px 8px" @click="adjustSelectedRule('spec', -1)">-</button>
+                    <button class="kv-btn" style="padding: 2px 8px" @click="adjustSelectedRule('spec', 1)">+</button>
+                  </span>
+                </div>
+              </div>
+
+              <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; font-size: 12px">
+                <div
+                  style="
+                    padding: 8px 10px;
+                    border-radius: 8px;
+                    background: var(--bg);
+                    border: 1px solid var(--border);
+                    display: flex;
+                    align-items: center;
+                    justify-content: space-between;
+                  "
+                >
+                  <span>代数: <strong class="kv-mono">{{ selectedItem.meta.updateTime }}</strong></span>
+                  <button class="kv-btn kv-btn-primary" style="padding: 3px 8px" @click="handleRotate(selectedItem)">
+                    +1 轮换
+                  </button>
+                </div>
+                <div
+                  style="
+                    padding: 8px 10px;
+                    border-radius: 8px;
+                    background: var(--bg);
+                    border: 1px solid var(--border);
+                  "
+                >
+                  限定符号: <span class="kv-mono">{{ selectedItem.meta.allowSpec || '默认全集' }}</span>
+                </div>
+                <div
+                  style="
+                    padding: 8px 10px;
+                    border-radius: 8px;
+                    background: var(--bg);
+                    border: 1px solid var(--border);
+                  "
+                >
+                  密钥类型: <span class="kv-mono">{{ selectedItem.meta.keyType || '无' }}</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- 备注 -->
+            <div>
+              <div style="font-size: 12px; color: var(--muted); margin-bottom: 6px">备注 (Memo)</div>
+              <div
+                style="
+                  padding: 12px;
+                  border-radius: 10px;
+                  background: var(--bg);
+                  border: 1px solid var(--border);
+                  min-height: 44px;
+                "
+              >
+                {{ selectedItem.meta.memo || '无备注' }}
+              </div>
+            </div>
+          </div>
+
+          <div v-else style="color: var(--muted); text-align: center; padding-top: 80px">
+            请从左侧选择或新建一条网站记录
+          </div>
+        </div>
+      </div>
+
+      <!-- 主视图 B：高密度现代表格布局 -->
+      <div v-else class="kv-table-main">
+        <div
+          style="
+            padding: 10px 14px;
+            border-bottom: 1px solid var(--border);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+          "
+        >
+          <input
+            v-model="searchQuery"
+            class="kv-input"
+            style="max-width: 320px"
+            type="search"
+            placeholder="快速筛选网站名称、域名或账号..."
+          />
+          <span style="font-size: 12px; color: var(--muted)">
+            共 {{ filteredItems.length }} 条记录 · 点击密码列直接复制
+          </span>
+        </div>
+        <div class="kv-table-scroll">
+          <table class="kv-table">
+            <thead>
+              <tr>
+                <th>网站名称</th>
+                <th>网址</th>
+                <th>登录名</th>
+                <th>密码 (点击复制)</th>
+                <th>模式 / 规则</th>
+                <th>代数</th>
+                <th>备注</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr
+                v-for="it in filteredItems"
+                :key="it.id"
+                @click="
+                  selectRow(it);
+                  viewMode = 'split';
+                "
+              >
+                <td style="font-weight: 600">
+                  {{ it.meta.webName }} <span v-if="it.meta.favorite">⭐</span>
+                </td>
+                <td class="kv-mono" style="color: var(--muted)">{{ it.meta.webAddr }}</td>
+                <td class="kv-mono">{{ it.meta.loginName }}</td>
+                <td
+                  class="kv-mono"
+                  style="color: var(--primary); font-weight: 600"
+                  @click.stop="handleCopyPassword(it)"
+                >
+                  •••••• 点击复制
+                </td>
+                <td class="kv-mono">
+                  {{ it.mode === 'derived' ? `KeyMaster (${it.meta.passwordLength})` : '固定密码' }}
+                </td>
+                <td class="kv-mono">{{ it.meta.updateTime }}</td>
+                <td style="color: var(--muted)">{{ it.meta.memo }}</td>
+                <td @click.stop>
+                  <div style="display: flex; gap: 6px">
+                    <button class="kv-btn" style="padding: 3px 8px" @click="openEditItemModal(it)">
+                      编辑
+                    </button>
+                    <button
+                      v-if="it.mode === 'derived'"
+                      class="kv-btn"
+                      style="padding: 3px 8px"
+                      @click="handleRotate(it)"
+                    >
+                      +1 轮换
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 新建 / 编辑记录弹窗 -->
+  <div v-if="showEditModal" class="kv-overlay" @click.self="showEditModal = false">
+    <div class="kv-card-modal" style="max-width: 540px">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px">
+        <h3 style="font-size: 16px; font-weight: 700">
+          {{ editForm.id ? '编辑记录' : '新建密码记录' }}
+        </h3>
+        <div class="kv-seg">
+          <button
+            type="button"
+            :class="{ active: editForm.mode === 'derived' }"
+            @click="editForm.mode = 'derived'"
+          >
+            ⚡ KeyMaster 算法派生
+          </button>
+          <button
+            type="button"
+            :class="{ active: editForm.mode === 'custom' }"
+            @click="editForm.mode = 'custom'"
+          >
+            🔐 自定义固定密码
+          </button>
+        </div>
+      </div>
+
+      <form style="display: flex; flex-direction: column; gap: 10px" @submit.prevent="submitSaveItem">
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px">
+          <div>
+            <label style="font-size: 12px; color: var(--muted)">网站名称 *</label>
+            <input v-model="editForm.meta.webName" class="kv-input" style="margin-top: 4px" required />
+          </div>
+          <div>
+            <label style="font-size: 12px; color: var(--muted)">网址 / 域名 *</label>
+            <input
+              v-model="editForm.meta.webAddr"
+              class="kv-input"
+              style="margin-top: 4px"
+              placeholder="https://evernote.com/"
+              required
+            />
+          </div>
+        </div>
+
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px">
+          <div>
+            <label style="font-size: 12px; color: var(--muted)">登录名 / 邮箱 *</label>
+            <input
+              v-model="editForm.meta.loginName"
+              class="kv-input"
+              style="margin-top: 4px"
+              required
+            />
+          </div>
+          <div>
+            <label style="font-size: 12px; color: var(--muted)">分类标签 (可选)</label>
+            <input v-model="editForm.meta.category" class="kv-input" style="margin-top: 4px" />
+          </div>
+        </div>
+
+        <template v-if="editForm.mode === 'derived'">
+          <div style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px">
+            <div>
+              <label style="font-size: 12px; color: var(--muted)">字母位数</label>
+              <input
+                v-model.number="editForm.alpha"
+                type="number"
+                min="4"
+                max="32"
+                class="kv-input"
+                style="margin-top: 4px"
+                @input="syncEditRuleFromParts"
+              />
+            </div>
+            <div>
+              <label style="font-size: 12px; color: var(--muted)">数字位数</label>
+              <input
+                v-model.number="editForm.digit"
+                type="number"
+                min="0"
+                max="9"
+                class="kv-input"
+                style="margin-top: 4px"
+                @input="syncEditRuleFromParts"
+              />
+            </div>
+            <div>
+              <label style="font-size: 12px; color: var(--muted)">符号位数</label>
+              <input
+                v-model.number="editForm.spec"
+                type="number"
+                min="0"
+                max="9"
+                class="kv-input"
+                style="margin-top: 4px"
+                @input="syncEditRuleFromParts"
+              />
+            </div>
+            <div>
+              <label style="font-size: 12px; color: var(--muted)">更新代数</label>
+              <input
+                v-model.number="editForm.meta.updateTime"
+                type="number"
+                min="1"
+                class="kv-input"
+                style="margin-top: 4px"
+              />
+            </div>
+          </div>
+          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px">
+            <div>
+              <label style="font-size: 12px; color: var(--muted)">限定特殊字符集 (留空为默认)</label>
+              <input
+                v-model="editForm.meta.allowSpec"
+                class="kv-input kv-mono"
+                style="margin-top: 4px"
+                placeholder="例如 !@#$%"
+              />
+            </div>
+            <div>
+              <label style="font-size: 12px; color: var(--muted)">密钥类型后缀 (可选)</label>
+              <input v-model="editForm.meta.keyType" class="kv-input kv-mono" style="margin-top: 4px" />
+            </div>
+          </div>
+        </template>
+
+        <template v-else>
+          <div>
+            <label style="font-size: 12px; color: var(--muted)">
+              自定义固定密码（使用主密码 AES-256-GCM 独立加密，{{ editForm.id ? '不修改密码可留空' : '必填' }}）
+            </label>
+            <input
+              v-model="editForm.customPassword"
+              type="password"
+              class="kv-input kv-mono"
+              style="margin-top: 4px"
+              :required="!editForm.id"
+            />
+          </div>
+        </template>
+
+        <div>
+          <label style="font-size: 12px; color: var(--muted)">备注 (Memo)</label>
+          <input v-model="editForm.meta.memo" class="kv-input" style="margin-top: 4px" />
+        </div>
+
+        <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px">
+          <button type="button" class="kv-btn" @click="showEditModal = false">取消</button>
+          <button type="submit" class="kv-btn kv-btn-primary">保存记录</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 多保险库切换弹窗 -->
+  <div
+    v-if="showVaultSwitcherModal"
+    class="kv-overlay"
+    @click.self="showVaultSwitcherModal = false"
+  >
+    <div class="kv-card-modal" style="max-width: 460px">
+      <h3 style="font-size: 16px; font-weight: 700; margin-bottom: 12px">切换或添加云盘保险库</h3>
+      <div style="display: flex; flex-direction: column; gap: 8px; margin-bottom: 16px">
+        <div
+          v-for="v in knownVaults"
+          :key="v.vaultId"
+          style="
+            padding: 10px 12px;
+            border-radius: 10px;
+            border: 1px solid var(--border);
+            background: var(--bg);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+          "
+        >
+          <div style="min-width: 0">
+            <div style="font-weight: 600">{{ v.name }}</div>
+            <div
+              class="kv-mono"
+              style="
+                font-size: 11px;
+                color: var(--muted);
+                white-space: nowrap;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                max-width: 270px;
+              "
+            >
+              {{ v.path }}
+            </div>
+          </div>
+          <button
+            class="kv-btn"
+            :class="{ 'kv-btn-primary': v.vaultId === activeVault?.vaultId }"
+            @click="handleSwitchKnownVault(v.vaultId)"
+          >
+            {{ v.vaultId === activeVault?.vaultId ? '当前使用' : '切换' }}
+          </button>
+        </div>
+      </div>
+      <div style="display: flex; justify-content: space-between">
+        <button
+          class="kv-btn kv-btn-primary"
+          @click="
+            showVaultSwitcherModal = false;
+            stage = 'onboarding';
+          "
+        >
+          + 新建 / 绑定 / 迁移其他库
+        </button>
+        <button class="kv-btn" @click="showVaultSwitcherModal = false">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 安全设置弹窗 -->
+  <div v-if="showSettingsModal" class="kv-overlay" @click.self="showSettingsModal = false">
+    <div class="kv-card-modal" style="max-width: 460px">
+      <h3 style="font-size: 16px; font-weight: 700; margin-bottom: 14px">安全与联动设置</h3>
+      <form style="display: flex; flex-direction: column; gap: 12px" @submit.prevent="submitSettings">
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px">
+          <div>
+            <label style="font-size: 12px; color: var(--muted)">空闲自动锁定 (分钟, 0=每次即锁)</label>
+            <input
+              v-model.number="settingsForm.autoLockMinutes"
+              type="number"
+              min="0"
+              class="kv-input"
+              style="margin-top: 4px"
+            />
+          </div>
+          <div>
+            <label style="font-size: 12px; color: var(--muted)">剪贴板自动清空 (秒, 0=不清空)</label>
+            <input
+              v-model.number="settingsForm.clipboardClearSeconds"
+              type="number"
+              min="0"
+              class="kv-input"
+              style="margin-top: 4px"
+            />
+          </div>
+        </div>
+
+        <label style="display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer">
+          <input v-model="settingsForm.minimizeToTray" type="checkbox" />
+          <span>点击窗口关闭按钮时最小化到系统托盘常驻（保障浏览器秒级联动）</span>
+        </label>
+
+        <div>
+          <label style="font-size: 12px; color: var(--muted)">
+            允许连接的 Chrome / Edge 扩展 ID（每行一个，已内置默认自用扩展 ID）
+          </label>
+          <textarea
+            v-model="settingsForm.extensionIdsText"
+            rows="3"
+            class="kv-input kv-mono"
+            style="margin-top: 4px"
+          ></textarea>
+        </div>
+
+        <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px">
+          <button type="button" class="kv-btn" @click="showSettingsModal = false">取消</button>
+          <button type="submit" class="kv-btn kv-btn-primary">保存设置</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</template>

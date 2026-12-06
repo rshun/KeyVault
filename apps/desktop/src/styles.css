@@ -1,0 +1,370 @@
+:root {
+  --bg: #f3f5f9;
+  --sidebar: #ebeff5;
+  --card: #ffffff;
+  --border: #dce2ec;
+  --text: #18212f;
+  --muted: #627086;
+  --primary: #0e6cd4;
+  --primary-hover: #0a58b0;
+  --primary-fg: #ffffff;
+  --accent-soft: #e6f0fc;
+  --danger: #d92d20;
+  --success: #15803d;
+  --warning: #b45309;
+  --mono: ui-monospace, SFMono-Regular, "Cascadia Mono", Consolas, monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #11151c;
+    --sidebar: #161b24;
+    --card: #1d2430;
+    --border: #2c3648;
+    --text: #eef2f8;
+    --muted: #93a1b7;
+    --primary: #2d8cff;
+    --primary-hover: #4ea0ff;
+    --primary-fg: #ffffff;
+    --accent-soft: rgba(45, 140, 255, 0.16);
+    --danger: #f87171;
+    --success: #4ade80;
+    --warning: #fbbf24;
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body,
+#app {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-size: 13px;
+  -webkit-font-smoothing: antialiased;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+.kv-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 7px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--text);
+  font-weight: 600;
+  font-size: 12px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.kv-btn:hover {
+  border-color: var(--primary);
+}
+
+.kv-btn-primary {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--primary-fg);
+}
+
+.kv-btn-primary:hover {
+  background: var(--primary-hover);
+  border-color: var(--primary-hover);
+}
+
+.kv-btn-danger {
+  color: var(--danger);
+  border-color: var(--border);
+}
+
+.kv-btn-danger:hover {
+  border-color: var(--danger);
+}
+
+.kv-input {
+  width: 100%;
+  padding: 8px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 13px;
+  outline: none;
+  transition: border-color 0.15s ease;
+}
+
+.kv-input:focus {
+  border-color: var(--primary);
+}
+
+.kv-mono {
+  font-family: var(--mono);
+}
+
+.kv-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--muted);
+}
+
+/* 顶栏与主骨架 */
+.kv-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+}
+
+.kv-topbar {
+  height: 50px;
+  padding: 0 16px;
+  background: var(--sidebar);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.kv-topbar-left,
+.kv-topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.kv-seg {
+  display: inline-flex;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 2px;
+}
+
+.kv-seg button {
+  border: none;
+  background: transparent;
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.kv-seg button.active {
+  background: var(--card);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.kv-workspace {
+  flex: 1;
+  display: grid;
+  grid-template-columns: 210px 1fr;
+  min-height: 0;
+}
+
+.kv-sidebar {
+  background: var(--sidebar);
+  border-right: 1px solid var(--border);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  overflow-y: auto;
+}
+
+.kv-nav-group-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  padding: 4px 8px;
+  margin-bottom: 4px;
+}
+
+.kv-nav-btn {
+  width: 100%;
+  border: 1px solid transparent;
+  background: transparent;
+  border-radius: 8px;
+  padding: 7px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--muted);
+  cursor: pointer;
+  margin-bottom: 2px;
+}
+
+.kv-nav-btn:hover {
+  color: var(--text);
+  background: var(--bg);
+}
+
+.kv-nav-btn.active {
+  background: var(--card);
+  border-color: var(--border);
+  color: var(--text);
+  font-weight: 600;
+}
+
+/* 三栏视图 */
+.kv-split-main {
+  display: grid;
+  grid-template-columns: 330px 1fr;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.kv-list-col {
+  border-right: 1px solid var(--border);
+  background: var(--card);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.kv-list-search {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.kv-list-scroll {
+  flex: 1;
+  overflow-y: auto;
+}
+
+.kv-list-row {
+  padding: 11px 13px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+}
+
+.kv-list-row:hover {
+  background: var(--bg);
+}
+
+.kv-list-row.active {
+  background: var(--accent-soft);
+  border-left: 3px solid var(--primary);
+}
+
+.kv-detail-col {
+  padding: 20px 24px;
+  overflow-y: auto;
+  background: var(--card);
+}
+
+/* 表格视图 */
+.kv-table-main {
+  display: flex;
+  flex-direction: column;
+  background: var(--card);
+  min-height: 0;
+}
+
+.kv-table-scroll {
+  flex: 1;
+  overflow: auto;
+}
+
+.kv-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.kv-table th,
+.kv-table td {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+}
+
+.kv-table th {
+  position: sticky;
+  top: 0;
+  background: var(--bg);
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.kv-table tbody tr:hover {
+  background: var(--bg);
+  cursor: pointer;
+}
+
+/* 居中卡片（解锁页 & 引导向导页） */
+.kv-center-screen {
+  height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  overflow-y: auto;
+}
+
+.kv-card-modal {
+  width: 100%;
+  max-width: 520px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 26px 28px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.08);
+}
+
+.kv-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.48);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 100;
+  padding: 16px;
+}
+
+.kv-toast {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  z-index: 200;
+  background: var(--card);
+  border: 1px solid var(--primary);
+  border-radius: 10px;
+  padding: 10px 14px;
+  font-size: 12px;
+  font-weight: 600;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
+}

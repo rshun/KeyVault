@@ -1,0 +1,135 @@
+import { invoke } from '@tauri-apps/api/core';
+
+export type PasswordMode = 'derived' | 'custom';
+
+export interface ItemMeta {
+  webName: string;
+  webAddr: string;
+  loginName: string;
+  passwordLength: string;
+  allowSpec: string;
+  keyType: string;
+  updateTime: number;
+  memo: string;
+  webIcon: string;
+  category: string;
+  favorite: boolean;
+}
+
+export interface VaultItemSummary {
+  id: string;
+  mode: PasswordMode;
+  meta: ItemMeta;
+  hasCustomPassword: boolean;
+  isDeleted: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface HistoryEntry {
+  historyId: string;
+  itemId: string;
+  action: string;
+  source: string;
+  mode: PasswordMode;
+  meta: ItemMeta;
+  hasCustomPassword: boolean;
+  recordedAt: string;
+}
+
+export interface KnownVaultEntry {
+  vaultId: string;
+  name: string;
+  path: string;
+}
+
+export interface AppLocalConfig {
+  activeVaultId: string | null;
+  knownVaults: KnownVaultEntry[];
+  autoLockMinutes: number;
+  clipboardClearSeconds: number;
+  minimizeToTray: boolean;
+  allowedExtensionIds: string[];
+}
+
+export interface BootstrapPayload {
+  stage: 'onboarding' | 'unlock' | 'main';
+  activeVault: KnownVaultEntry | null;
+  knownVaults: KnownVaultEntry[];
+  unlocked: boolean;
+  config: AppLocalConfig;
+  notice: string | null;
+}
+
+export interface LegacyUserEntry {
+  id: number;
+  username: string;
+  dbPath: string;
+}
+
+export interface MigrationReport {
+  legacyUsername: string;
+  sourceVaultFile: string;
+  targetVaultFile: string;
+  vaultId: string;
+  migratedCount: number;
+}
+
+export interface KeyLenInfo {
+  alpha_len: number;
+  upper_len: number;
+  digit_len: number;
+  spec_len: number;
+  total_len: number;
+}
+
+export const kvApi = {
+  bootstrap: () => invoke<BootstrapPayload>('app_bootstrap'),
+  createNewVault: (vaultPath: string, name: string, vaultSecret: string, masterPassword: string) =>
+    invoke<BootstrapPayload>('create_new_vault', { vaultPath, name, vaultSecret, masterPassword }),
+  bindExistingVault: (vaultPath: string, name?: string, vaultSecret?: string) =>
+    invoke<BootstrapPayload>('bind_existing_vault', { vaultPath, name, vaultSecret }),
+  switchKnownVault: (vaultId: string) =>
+    invoke<BootstrapPayload>('switch_known_vault', { vaultId }),
+  scanLegacyUsers: (usersDbPath: string) =>
+    invoke<LegacyUserEntry[]>('scan_legacy_users', { usersDbPath }),
+  migrateLegacyDb: (params: {
+    legacyPath: string;
+    username?: string;
+    legacyConfigPassword: string;
+    masterPassword: string;
+    targetVaultPath: string;
+    vaultName?: string;
+  }) => invoke<[BootstrapPayload, MigrationReport]>('migrate_legacy_db', params),
+  unlockVault: (masterPassword: string) =>
+    invoke<BootstrapPayload>('unlock_vault', { masterPassword }),
+  lockVault: () => invoke<BootstrapPayload>('lock_vault'),
+  listItems: (includeDeleted = false) =>
+    invoke<VaultItemSummary[]>('list_vault_items', { includeDeleted }),
+  parseRuleCode: (code: string) => invoke<KeyLenInfo>('parse_rule_code', { code }),
+  revealItemPassword: (id: string) => invoke<string>('reveal_item_password', { id }),
+  copyItemPassword: (id: string) => invoke<number>('copy_item_password', { id }),
+  copyPlainText: (text: string) => invoke<void>('copy_plain_text', { text }),
+  clearClipboardNow: () => invoke<void>('clear_clipboard_now'),
+  saveDerivedItem: (id: string | null, meta: ItemMeta) =>
+    invoke<VaultItemSummary>('save_derived_item', { id, meta }),
+  saveCustomItem: (id: string | null, meta: ItemMeta, customPassword?: string) =>
+    invoke<VaultItemSummary>('save_custom_item', { id, meta, customPassword }),
+  rotateItem: (id: string) => invoke<VaultItemSummary>('rotate_item', { id }),
+  deleteItem: (id: string) => invoke<void>('delete_item', { id }),
+  restoreItem: (id: string) => invoke<VaultItemSummary>('restore_item', { id }),
+  getHistory: (itemId: string | null, limit = 30) =>
+    invoke<HistoryEntry[]>('get_history', { itemId, limit }),
+  rollbackHistory: (historyId: string) =>
+    invoke<VaultItemSummary>('rollback_history', { historyId }),
+  importJsonFile: (filePath: string) => invoke<number>('import_json_file', { filePath }),
+  exportJsonFile: (filePath: string) => invoke<number>('export_json_file', { filePath }),
+  updateSettings: (params: {
+    autoLockMinutes: number;
+    clipboardClearSeconds: number;
+    minimizeToTray: boolean;
+    allowedExtensionIds: string[];
+  }) => invoke<AppLocalConfig>('update_settings', params),
+  bindBrowserExtensions: () => invoke<string[]>('bind_browser_extensions'),
+  openExternalUrl: (webAddr: string) => invoke<void>('open_external_url', { webAddr }),
+};

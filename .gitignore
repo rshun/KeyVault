@@ -2,3 +2,9 @@ node_modules
 dist
 keyvault.db
 .vscode
+target/
+apps/desktop/node_modules/
+apps/desktop/dist/
+*.keyvault.db
+*.bak
+.agent_context.md

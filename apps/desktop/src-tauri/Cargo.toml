@@ -1,0 +1,20 @@
+[package]
+name = "keyvault-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+default-run = "keyvault-desktop"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+keyvault-core = { path = "../../../crates/keyvault-core" }
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-clipboard-manager = "2"
+tauri-plugin-shell = "2"
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+zeroize.workspace = true
