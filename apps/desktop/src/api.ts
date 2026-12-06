@@ -105,6 +105,16 @@ export const kvApi = {
   unlockVault: (masterPassword: string) =>
     invoke<BootstrapPayload>('unlock_vault', { masterPassword }),
   lockVault: () => invoke<BootstrapPayload>('lock_vault'),
+  changeMasterPassword: (currentMasterPassword: string, newMasterPassword: string) =>
+    invoke<BootstrapPayload>('change_master_password', {
+      currentMasterPassword,
+      newMasterPassword,
+    }),
+  resetMasterPassword: (vaultSecret: string, newMasterPassword: string) =>
+    invoke<BootstrapPayload>('reset_master_password', {
+      vaultSecret,
+      newMasterPassword,
+    }),
   listItems: (includeDeleted = false) =>
     invoke<VaultItemSummary[]>('list_vault_items', { includeDeleted }),
   parseRuleCode: (code: string) => invoke<KeyLenInfo>('parse_rule_code', { code }),

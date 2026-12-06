@@ -176,6 +176,168 @@ impl VaultSession {
         self.unlocked = None;
     }
 
+    /// 常规修改主密码：验证当前主密码后，在单 SQLite 事务内更新主密码校验指纹，
+    /// 并使用新主密码自动重新加密所有「自定义固定密码」及历史快照密文。
+    /// 返回本次自动重加密的自定义固定密码条目数量。
+    pub fn change_master_password(
+        &mut self,
+        current_master_password: &str,
+        new_master_password: &str,
+    ) -> Result<usize> {
+        if new_master_password.is_empty() {
+            return Err(KeyVaultError::InvalidInput("新主密码不能为空".to_string()));
+        }
+
+        let old_master_key = derive_key_argon2id(
+            current_master_password,
+            &self.master_salt,
+            DOMAIN_MASTER_KEY,
+        )?;
+        if !verify_key_verifier(
+            &old_master_key,
+            &self.master_verifier,
+            META_MASTER_VERIFIER.as_bytes(),
+        ) {
+            return Err(KeyVaultError::InvalidMasterPassword);
+        }
+
+        let new_master_salt = generate_salt();
+        let new_master_key =
+            derive_key_argon2id(new_master_password, &new_master_salt, DOMAIN_MASTER_KEY)?;
+        let new_master_verifier =
+            create_key_verifier(&new_master_key, META_MASTER_VERIFIER.as_bytes())?;
+
+        let conn = open_cloud_safe_sqlite(&self.vault_path)?;
+        let tx = conn.unchecked_transaction()?;
+
+        let custom_rows: Vec<(String, Vec<u8>)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, custom_pwd_cipher FROM vault_items WHERE custom_pwd_cipher IS NOT NULL",
+            )?;
+            let mapped = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })?;
+            let mut list = Vec::new();
+            for r in mapped {
+                list.push(r?);
+            }
+            list
+        };
+
+        let mut reencrypted_count = 0usize;
+        for (id, old_blob) in custom_rows {
+            if old_blob.is_empty() {
+                continue;
+            }
+            let plain = Zeroizing::new(decrypt_aead(&old_master_key, &old_blob, id.as_bytes())?);
+            let new_blob = encrypt_aead(&new_master_key, &plain, id.as_bytes())?;
+            tx.execute(
+                "UPDATE vault_items SET custom_pwd_cipher = ?1 WHERE id = ?2",
+                params![new_blob, id],
+            )?;
+            reencrypted_count += 1;
+        }
+
+        let history_rows: Vec<(String, String, Vec<u8>)> = {
+            let mut stmt = tx.prepare(
+                "SELECT history_id, item_id, snapshot_custom_pwd FROM item_history WHERE snapshot_custom_pwd IS NOT NULL",
+            )?;
+            let mapped = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            })?;
+            let mut list = Vec::new();
+            for r in mapped {
+                list.push(r?);
+            }
+            list
+        };
+
+        for (history_id, item_id, old_blob) in history_rows {
+            if old_blob.is_empty() {
+                continue;
+            }
+            if let Ok(plain_raw) = decrypt_aead(&old_master_key, &old_blob, item_id.as_bytes()) {
+                let plain = Zeroizing::new(plain_raw);
+                let new_blob = encrypt_aead(&new_master_key, &plain, item_id.as_bytes())?;
+                tx.execute(
+                    "UPDATE item_history SET snapshot_custom_pwd = ?1 WHERE history_id = ?2",
+                    params![new_blob, history_id],
+                )?;
+            }
+        }
+
+        upsert_meta(&tx, META_MASTER_SALT, &new_master_salt)?;
+        upsert_meta(&tx, META_MASTER_VERIFIER, &new_master_verifier)?;
+        tx.commit()?;
+
+        self.master_salt = new_master_salt;
+        self.master_verifier = new_master_verifier;
+        self.unlocked = Some(UnlockedMaster {
+            master_password: Zeroizing::new(new_master_password.to_string()),
+            master_key: new_master_key,
+        });
+
+        Ok(reencrypted_count)
+    }
+
+    /// 紧急重置主密码（适用于建库时手滑输错主密码）：显式验证「保险库密钥（原配置文件密码）」后重置主密码校验指纹。
+    /// - 所有 KeyMaster 算法派生记录 100% 无损保留；
+    /// - 若存在使用旧未知主密码加密的自定义固定密码记录，将清除其无法解密的密文并转回派生模式，返回受影响条数供界面提示。
+    pub fn reset_master_password_with_vault_secret(
+        &mut self,
+        vault_passphrase: &str,
+        new_master_password: &str,
+    ) -> Result<usize> {
+        if new_master_password.is_empty() {
+            return Err(KeyVaultError::InvalidInput("新主密码不能为空".to_string()));
+        }
+
+        let conn = open_cloud_safe_sqlite(&self.vault_path)?;
+        let vault_salt = to_salt_array(&get_meta(&conn, META_VAULT_SALT)?)?;
+        let vault_verifier = get_meta(&conn, META_VAULT_VERIFIER)?;
+        let candidate_vault_key =
+            derive_key_argon2id(vault_passphrase, &vault_salt, DOMAIN_VAULT_KEY)?;
+        if !verify_key_verifier(
+            &candidate_vault_key,
+            &vault_verifier,
+            META_VAULT_VERIFIER.as_bytes(),
+        ) {
+            return Err(KeyVaultError::InvalidVaultKey);
+        }
+
+        let new_master_salt = generate_salt();
+        let new_master_key =
+            derive_key_argon2id(new_master_password, &new_master_salt, DOMAIN_MASTER_KEY)?;
+        let new_master_verifier =
+            create_key_verifier(&new_master_key, META_MASTER_VERIFIER.as_bytes())?;
+
+        let tx = conn.unchecked_transaction()?;
+        let cleared_custom_count = tx.execute(
+            "UPDATE vault_items SET mode = 'derived', custom_pwd_cipher = NULL WHERE custom_pwd_cipher IS NOT NULL OR mode = 'custom'",
+            [],
+        )?;
+        tx.execute(
+            "UPDATE item_history SET mode = 'derived', snapshot_custom_pwd = NULL WHERE snapshot_custom_pwd IS NOT NULL OR mode = 'custom'",
+            [],
+        )?;
+        upsert_meta(&tx, META_MASTER_SALT, &new_master_salt)?;
+        upsert_meta(&tx, META_MASTER_VERIFIER, &new_master_verifier)?;
+        tx.commit()?;
+
+        self.master_salt = new_master_salt;
+        self.master_verifier = new_master_verifier;
+        self.unlocked = Some(UnlockedMaster {
+            master_password: Zeroizing::new(new_master_password.to_string()),
+            master_key: new_master_key,
+        });
+
+        Ok(cleared_custom_count)
+    }
+
     /// 列出全部记录摘要（脱敏，不含任何密码明文）。
     pub fn list_items(&self, include_deleted: bool) -> Result<Vec<VaultItemSummary>> {
         let conn = open_cloud_safe_sqlite(&self.vault_path)?;

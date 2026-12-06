@@ -293,6 +293,54 @@ fn lock_vault(state: State<'_, Arc<Mutex<DesktopState>>>) -> Result<BootstrapPay
 }
 
 #[tauri::command]
+fn change_master_password(
+    state: State<'_, Arc<Mutex<DesktopState>>>,
+    current_master_password: String,
+    new_master_password: String,
+) -> Result<BootstrapPayload, String> {
+    let cur = Zeroizing::new(current_master_password);
+    let next = Zeroizing::new(new_master_password);
+    let mut guard = state.lock().map_err(|_| "状态锁异常".to_string())?;
+    let sess = guard
+        .session
+        .as_mut()
+        .ok_or_else(|| "尚未加载保险库文件".to_string())?;
+    let reencrypted = sess.change_master_password(&cur, &next).map_err(map_err)?;
+    guard.touch();
+    let msg = if reencrypted > 0 {
+        format!("主密码修改成功！已自动为您重新加密 {reencrypted} 条自定义固定密码记录")
+    } else {
+        "主密码修改成功！所有派生记录已切换为按新主密码实时计算".to_string()
+    };
+    Ok(guard.build_bootstrap(Some(msg)))
+}
+
+#[tauri::command]
+fn reset_master_password(
+    state: State<'_, Arc<Mutex<DesktopState>>>,
+    vault_secret: String,
+    new_master_password: String,
+) -> Result<BootstrapPayload, String> {
+    let v_sec = Zeroizing::new(vault_secret);
+    let next = Zeroizing::new(new_master_password);
+    let mut guard = state.lock().map_err(|_| "状态锁异常".to_string())?;
+    let sess = guard
+        .session
+        .as_mut()
+        .ok_or_else(|| "尚未加载保险库文件".to_string())?;
+    let cleared = sess
+        .reset_master_password_with_vault_secret(&v_sec, &next)
+        .map_err(map_err)?;
+    guard.touch();
+    let msg = if cleared > 0 {
+        format!("主密码已重置并解锁（另有 {cleared} 条自定义固定密码因缺少原主密码已清空密文，请重新设置其密码）")
+    } else {
+        "主密码校验指纹已重置并成功解锁！所有 KeyMaster 派生记录均无损保留".to_string()
+    };
+    Ok(guard.build_bootstrap(Some(msg)))
+}
+
+#[tauri::command]
 fn list_vault_items(
     state: State<'_, Arc<Mutex<DesktopState>>>,
     include_deleted: bool,
@@ -836,6 +884,8 @@ fn main() {
             migrate_legacy_db,
             unlock_vault,
             lock_vault,
+            change_master_password,
+            reset_master_password,
             list_vault_items,
             parse_rule_code,
             extract_seed_hostname,
