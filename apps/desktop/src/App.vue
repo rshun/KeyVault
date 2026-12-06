@@ -118,6 +118,23 @@ const settingsForm = reactive({
   extensionIdsText: '',
 });
 
+const showChangeMasterModal = ref(false);
+const showResetMasterModal = ref(false);
+
+const changeMasterForm = reactive({
+  currentPassword: '',
+  newPassword: '',
+  confirmPassword: '',
+  error: '',
+});
+
+const resetMasterForm = reactive({
+  vaultSecret: '',
+  newPassword: '',
+  confirmPassword: '',
+  error: '',
+});
+
 function notify(msg: string, ms = 2800) {
   toastText.value = msg;
   if (toastTimer) clearTimeout(toastTimer);
@@ -701,6 +718,71 @@ async function handleClearClipboard() {
   notify('剪贴板已立即清空');
 }
 
+function openChangeMasterModal() {
+  changeMasterForm.currentPassword = '';
+  changeMasterForm.newPassword = '';
+  changeMasterForm.confirmPassword = '';
+  changeMasterForm.error = '';
+  showSettingsModal.value = false;
+  showChangeMasterModal.value = true;
+}
+
+async function submitChangeMaster() {
+  changeMasterForm.error = '';
+  if (changeMasterForm.newPassword !== changeMasterForm.confirmPassword) {
+    changeMasterForm.error = '两次输入的新主密码不一致，请核对';
+    return;
+  }
+  try {
+    const boot = await kvApi.changeMasterPassword(
+      changeMasterForm.currentPassword,
+      changeMasterForm.newPassword
+    );
+    changeMasterForm.currentPassword = '';
+    changeMasterForm.newPassword = '';
+    changeMasterForm.confirmPassword = '';
+    showChangeMasterModal.value = false;
+    revealedPassword.value = null;
+    applyBootstrap(boot);
+    await refreshVaultData();
+  } catch (err) {
+    changeMasterForm.error = String(err);
+  }
+}
+
+function openResetMasterModal() {
+  resetMasterForm.vaultSecret = '';
+  resetMasterForm.newPassword = '';
+  resetMasterForm.confirmPassword = '';
+  resetMasterForm.error = '';
+  showResetMasterModal.value = true;
+}
+
+async function submitResetMaster() {
+  resetMasterForm.error = '';
+  if (resetMasterForm.newPassword !== resetMasterForm.confirmPassword) {
+    resetMasterForm.error = '两次输入的新主密码不一致，请核对';
+    return;
+  }
+  try {
+    const boot = await kvApi.resetMasterPassword(
+      resetMasterForm.vaultSecret,
+      resetMasterForm.newPassword
+    );
+    resetMasterForm.vaultSecret = '';
+    resetMasterForm.newPassword = '';
+    resetMasterForm.confirmPassword = '';
+    showResetMasterModal.value = false;
+    unlockMasterPwd.value = '';
+    unlockError.value = '';
+    revealedPassword.value = null;
+    applyBootstrap(boot);
+    await refreshVaultData();
+  } catch (err) {
+    resetMasterForm.error = String(err);
+  }
+}
+
 onMounted(async () => {
   try {
     const boot = await kvApi.bootstrap();
@@ -1017,6 +1099,15 @@ onUnmounted(() => {
         <button type="submit" class="kv-btn kv-btn-primary" style="padding: 10px">
           解锁进入保险库
         </button>
+        <div style="text-align: center; margin-top: 2px">
+          <a
+            href="#"
+            style="font-size: 12px; color: var(--muted)"
+            @click.prevent="openResetMasterModal"
+          >
+            建库手滑输错或忘记主密码？凭保险库密钥重置
+          </a>
+        </div>
       </form>
     </div>
   </div>
@@ -1955,9 +2046,165 @@ onUnmounted(() => {
           ></textarea>
         </div>
 
+        <div
+          style="
+            padding: 11px 12px;
+            border-radius: 10px;
+            background: var(--bg);
+            border: 1px solid var(--border);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+          "
+        >
+          <div style="font-size: 12px">
+            <div style="font-weight: 600">🔑 主密码管理</div>
+            <div style="color: var(--muted); font-size: 11px; margin-top: 2px">
+              修改主密码并自动重新加密所有自定义固定密码记录
+            </div>
+          </div>
+          <button type="button" class="kv-btn" @click="openChangeMasterModal">
+            修改主密码
+          </button>
+        </div>
+
         <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px">
           <button type="button" class="kv-btn" @click="showSettingsModal = false">取消</button>
           <button type="submit" class="kv-btn kv-btn-primary">保存设置</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 常规修改主密码弹窗 -->
+  <div
+    v-if="showChangeMasterModal"
+    class="kv-overlay"
+    @click.self="showChangeMasterModal = false"
+  >
+    <div class="kv-card-modal" style="max-width: 460px">
+      <h3 style="font-size: 16px; font-weight: 700; margin-bottom: 8px">修改主密码</h3>
+      <p style="font-size: 12px; color: var(--muted); margin-bottom: 14px; line-height: 1.5">
+        • <strong>自定义固定密码记录</strong>：将在单个数据库事务内自动用新主密码重新加密，原密码不变；<br />
+        • <strong>KeyMaster 算法派生记录</strong>：修改后将立即基于新主密码实时计算各网站密码。
+      </p>
+
+      <form style="display: flex; flex-direction: column; gap: 11px" @submit.prevent="submitChangeMaster">
+        <div
+          v-if="changeMasterForm.error"
+          style="
+            padding: 8px 10px;
+            border-radius: 8px;
+            background: rgba(217, 45, 32, 0.12);
+            color: var(--danger);
+            font-size: 12px;
+          "
+        >
+          {{ changeMasterForm.error }}
+        </div>
+        <div>
+          <label style="font-size: 12px; color: var(--muted)">当前主密码 *</label>
+          <input
+            v-model="changeMasterForm.currentPassword"
+            type="password"
+            class="kv-input"
+            style="margin-top: 4px"
+            required
+          />
+        </div>
+        <div>
+          <label style="font-size: 12px; color: var(--muted)">新主密码 *</label>
+          <input
+            v-model="changeMasterForm.newPassword"
+            type="password"
+            class="kv-input"
+            style="margin-top: 4px"
+            required
+          />
+        </div>
+        <div>
+          <label style="font-size: 12px; color: var(--muted)">确认新主密码 *</label>
+          <input
+            v-model="changeMasterForm.confirmPassword"
+            type="password"
+            class="kv-input"
+            style="margin-top: 4px"
+            required
+          />
+        </div>
+        <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px">
+          <button type="button" class="kv-btn" @click="showChangeMasterModal = false">取消</button>
+          <button type="submit" class="kv-btn kv-btn-primary">确认修改主密码</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 凭保险库密钥紧急重置主密码弹窗 -->
+  <div
+    v-if="showResetMasterModal"
+    class="kv-overlay"
+    @click.self="showResetMasterModal = false"
+  >
+    <div class="kv-card-modal" style="max-width: 460px">
+      <h3 style="font-size: 16px; font-weight: 700; margin-bottom: 8px">
+        凭保险库密钥重置主密码
+      </h3>
+      <p style="font-size: 12px; color: var(--muted); margin-bottom: 14px; line-height: 1.5">
+        适用于建库/迁移时手滑输错主密码的场景。需验证您的<strong>保险库密钥（原配置文件密码）</strong>：<br />
+        • 所有 <strong>KeyMaster 算法派生记录</strong> 100% 无损保留；<br />
+        • 若有使用旧主密码加密的自定义固定密码记录，其旧密文将被清空，重置后需重新填写该固定密码。
+      </p>
+
+      <form style="display: flex; flex-direction: column; gap: 11px" @submit.prevent="submitResetMaster">
+        <div
+          v-if="resetMasterForm.error"
+          style="
+            padding: 8px 10px;
+            border-radius: 8px;
+            background: rgba(217, 45, 32, 0.12);
+            color: var(--danger);
+            font-size: 12px;
+          "
+        >
+          {{ resetMasterForm.error }}
+        </div>
+        <div>
+          <label style="font-size: 12px; color: var(--muted)">
+            保险库密钥（建库时设置的库密钥 / 旧版配置文件密码）*
+          </label>
+          <input
+            v-model="resetMasterForm.vaultSecret"
+            type="password"
+            class="kv-input"
+            style="margin-top: 4px"
+            required
+          />
+        </div>
+        <div>
+          <label style="font-size: 12px; color: var(--muted)">设置新主密码 *</label>
+          <input
+            v-model="resetMasterForm.newPassword"
+            type="password"
+            class="kv-input"
+            style="margin-top: 4px"
+            required
+          />
+        </div>
+        <div>
+          <label style="font-size: 12px; color: var(--muted)">确认新主密码 *</label>
+          <input
+            v-model="resetMasterForm.confirmPassword"
+            type="password"
+            class="kv-input"
+            style="margin-top: 4px"
+            required
+          />
+        </div>
+        <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px">
+          <button type="button" class="kv-btn" @click="showResetMasterModal = false">取消</button>
+          <button type="submit" class="kv-btn kv-btn-primary">验证并重置主密码</button>
         </div>
       </form>
     </div>

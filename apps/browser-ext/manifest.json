@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "KeyVault 2.0 Autofill Assistant",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "description": "KeyVault 2.0 Chrome & Edge 自动填充助手（基于 Native Messaging 安全通信，主密码零落盘）",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAm+W1y6e8CF+BdkG2H5sW2astbsQ47EMCxmYa6Ux0RFAP+D6R2145GfgOpinWsNBBOCXMeDk51vIpm/zH2rujbOhR5nPHbOZhaq0FFo6y1cl+UydUWg/UBtyfUixivJX6xUaPGBkQj5TevMt3aZyMC5ql507tt1smQzOTZB9myyqJ/eKRvqXssYHtlggNddqNDfIpgjdRjiFvMG1mnr12euuLFS8nXdtmfZAvuqIfx35j0hN8U6n+T21knLjW5QWMRwEXamcJ8bLoUsekxWAf/wpYrivPjEWvpEJFqA1HhWesj97pmEiLTF5+N6CH6CE0NAaEmCxgfD/gCre1jvyCCQIDAQAB",
   "permissions": [
