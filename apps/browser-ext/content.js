@@ -1,3 +1,23 @@
+// 探测当前活动页面是否存在可见、可编辑的密码输入框（避免在已登录页误触发剪贴板写入或自动关闭）
+export function detectVisiblePasswordInput() {
+  function isVisible(el) {
+    if (!el || el.disabled || el.readOnly) return false;
+    const rect = el.getBoundingClientRect();
+    const style = window.getComputedStyle(el);
+    return (
+      rect.width > 0 &&
+      rect.height > 0 &&
+      style.visibility !== 'hidden' &&
+      style.display !== 'none'
+    );
+  }
+
+  const pwdInputs = Array.from(document.querySelectorAll('input[type="password"]')).filter(
+    isVisible
+  );
+  return { hasPasswordInput: pwdInputs.length > 0 };
+}
+
 // 注入当前活动标签页执行表单智能识别与自动填充（兼容 React / Vue / 原生表单受控输入）
 export function fillCredentialsIntoPage(loginName, password) {
   function setNativeInputValue(el, val) {

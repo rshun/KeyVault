@@ -134,6 +134,29 @@ body {
   color: var(--success-fg);
 }
 
+.kv-alert-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.kv-alert-action {
+  border: none;
+  background: transparent;
+  color: inherit;
+  text-decoration: underline;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.kv-unlock-row .kv-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .kv-unlock-bar,
 .kv-unlocked-bar {
   margin: 8px 12px 0;
