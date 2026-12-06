@@ -401,14 +401,21 @@ fn convert(
             let j = (util_sumchar(p_sub) + util_gdigit(q_sub)) % pwd_len;
             if is_ascii_lower(dst_array[j]) {
                 i += 1;
-                if let Some(&rep_byte) = p_sub.as_bytes().get(j) {
-                    let rep_char = rep_byte as char;
-                    match flag {
-                        1 => dst_array[j] = util_char2spec(rep_char),
-                        2 => dst_array[j] = rep_char,
-                        3 => dst_array[j] = dst_array[j].to_ascii_uppercase(),
-                        _ => {}
+                match flag {
+                    1 => {
+                        if let Some(&rep_byte) = p_sub.as_bytes().get(j) {
+                            dst_array[j] = util_char2spec(rep_byte as char);
+                        }
                     }
+                    2 => {
+                        if let Some(&rep_byte) = p_sub.as_bytes().get(j) {
+                            dst_array[j] = rep_byte as char;
+                        }
+                    }
+                    3 => {
+                        dst_array[j] = dst_array[j].to_ascii_uppercase();
+                    }
+                    _ => {}
                 }
             }
             p_ptr += 1;

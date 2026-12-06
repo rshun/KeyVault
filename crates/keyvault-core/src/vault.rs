@@ -227,7 +227,7 @@ impl VaultSession {
         Ok(items)
     }
 
-    /// 按关键词检索（匹配网站名称、网址、登录名、分类、备注）。
+    /// 按关键词检索（匹配网站名称、主网址、关联别名网址、登录名、分类、备注）。
     pub fn search_items(&self, query: &str) -> Result<Vec<VaultItemSummary>> {
         let q = query.trim().to_lowercase();
         let all = self.list_items(false)?;
@@ -239,6 +239,11 @@ impl VaultSession {
             .filter(|it| {
                 it.meta.web_name.to_lowercase().contains(&q)
                     || it.meta.web_addr.to_lowercase().contains(&q)
+                    || it
+                        .meta
+                        .alias_addrs
+                        .iter()
+                        .any(|a| a.to_lowercase().contains(&q))
                     || it.meta.login_name.to_lowercase().contains(&q)
                     || it.meta.category.to_lowercase().contains(&q)
                     || it.meta.memo.to_lowercase().contains(&q)
@@ -246,7 +251,8 @@ impl VaultSession {
             .collect())
     }
 
-    /// 按当前浏览器标签页 URL / 域名智能匹配账号（供 Chrome / Edge 自动填充调用）。
+    /// 按当前浏览器标签页 URL / 域名智能匹配账号（同时匹配主网址 `web_addr` 与所有关联别名 `alias_addrs`）。
+    /// 注意：命中别名时，后续密码计算依然严格以主网址 `web_addr` 为种子，确保派生密码不变。
     pub fn match_items_by_url(&self, page_url_or_host: &str) -> Result<Vec<VaultItemSummary>> {
         let target_host = extract_hostname_or_raw(page_url_or_host).to_lowercase();
         if target_host.is_empty() {
@@ -256,16 +262,25 @@ impl VaultSession {
         let mut matched: Vec<(u8, VaultItemSummary)> = Vec::new();
 
         for item in all {
-            let item_host = extract_hostname_or_raw(&item.meta.web_addr).to_lowercase();
-            if item_host.is_empty() {
-                continue;
-            }
-            if item_host == target_host {
+            let primary_host = extract_hostname_or_raw(&item.meta.web_addr).to_lowercase();
+            let alias_hosts: Vec<String> = item
+                .meta
+                .alias_addrs
+                .iter()
+                .map(|a| extract_hostname_or_raw(a).to_lowercase())
+                .filter(|h| !h.is_empty())
+                .collect();
+
+            if !primary_host.is_empty() && primary_host == target_host {
                 matched.push((0, item));
-            } else if target_host.ends_with(&format!(".{item_host}"))
-                || item_host.ends_with(&format!(".{target_host}"))
-            {
+            } else if alias_hosts.iter().any(|ah| ah == &target_host) {
                 matched.push((1, item));
+            } else if (!primary_host.is_empty() && is_subdomain_match(&primary_host, &target_host))
+                || alias_hosts
+                    .iter()
+                    .any(|ah| is_subdomain_match(ah, &target_host))
+            {
+                matched.push((2, item));
             }
         }
 
@@ -277,6 +292,32 @@ impl VaultSession {
         });
 
         Ok(matched.into_iter().map(|(_, it)| it).collect())
+    }
+
+    /// 为已有记录追加一个关联别名网址（如将 `openwrt.lan` 绑定到 `192.168.19.3`），不影响原派生密码。
+    pub fn add_item_alias(
+        &self,
+        id: &str,
+        alias_url_or_host: &str,
+        source: &str,
+    ) -> Result<VaultItemSummary> {
+        let clean_alias = extract_hostname_or_raw(alias_url_or_host.trim());
+        if clean_alias.is_empty() {
+            return Err(KeyVaultError::InvalidInput("关联别名网址不能为空".to_string()));
+        }
+        let current = self.get_item(id)?;
+        let mut meta = current.meta.clone();
+        let primary_host = extract_hostname_or_raw(&meta.web_addr);
+        if !primary_host.eq_ignore_ascii_case(&clean_alias)
+            && !meta
+                .alias_addrs
+                .iter()
+                .any(|existing| extract_hostname_or_raw(existing).eq_ignore_ascii_case(&clean_alias))
+        {
+            meta.alias_addrs.push(clean_alias);
+            return self.update_item_meta(id, meta, source);
+        }
+        Ok(current)
     }
 
     /// 获取单条记录详情（脱敏）。
@@ -610,9 +651,9 @@ impl VaultSession {
         }
     }
 
-    /// 导入兼容 `demo.json` 的 JSON 文本（自动支持单个 JSON 对象或数组）。
+    /// 导入兼容 `demo.json` 的 JSON 文本（自动支持单个 JSON 对象或数组，兼容 UTF-8 BOM）。
     pub fn import_legacy_json(&self, json_text: &str, source: &str) -> Result<usize> {
-        let trimmed = json_text.trim();
+        let trimmed = json_text.trim_start_matches('\u{feff}').trim();
         let records: Vec<LegacyJsonRecord> = if trimmed.starts_with('[') {
             serde_json::from_str(trimmed)?
         } else {
@@ -716,6 +757,16 @@ fn record_history_snapshot(
     Ok(())
 }
 
+fn is_subdomain_match(host_a: &str, host_b: &str) -> bool {
+    // 仅对常规域名启用子域名后缀匹配，避免纯 IPv4 地址误匹配后缀
+    if host_a.chars().all(|c| c.is_ascii_digit() || c == '.')
+        || host_b.chars().all(|c| c.is_ascii_digit() || c == '.')
+    {
+        return false;
+    }
+    host_b.ends_with(&format!(".{host_a}")) || host_a.ends_with(&format!(".{host_b}"))
+}
+
 fn normalize_meta(meta: &mut ItemMeta) -> Result<()> {
     meta.web_name = meta.web_name.trim().to_string();
     meta.web_addr = meta.web_addr.trim().to_string();
@@ -728,7 +779,23 @@ fn normalize_meta(meta: &mut ItemMeta) -> Result<()> {
     if meta.web_name.is_empty() {
         meta.web_name = extract_hostname_or_raw(&meta.web_addr);
     }
-    if meta.password_length.trim().is_empty() {
+    // 规范化并去重关联别名列表
+    let mut dedup_aliases: Vec<String> = Vec::new();
+    for raw_alias in &meta.alias_addrs {
+        let trimmed = raw_alias.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !dedup_aliases
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            dedup_aliases.push(trimmed.to_string());
+        }
+    }
+    meta.alias_addrs = dedup_aliases;
+
+    if meta.password_length.is_empty() {
         meta.password_length = "811".to_string();
     }
     if meta.update_time == 0 {

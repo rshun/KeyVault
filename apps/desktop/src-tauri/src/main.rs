@@ -1,10 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use keyvault_core::{
-    derive_site_password, list_legacy_users, migrate_legacy_vault_db, parse_key_len,
-    register_chrome_and_edge_host, AppLocalConfig, DeriveParams, HistoryEntry, ItemMeta,
-    KeyVaultError, KnownVaultEntry, LegacyUserEntry, MigrationReport, OsKeyringStore, SecretStore,
-    VaultItemSummary, VaultSession,
+    derive_site_password, extract_hostname_or_raw, list_legacy_users, migrate_legacy_vault_db,
+    parse_key_len, register_chrome_and_edge_host, AppLocalConfig, DeriveParams, HistoryEntry,
+    ItemMeta, KeyVaultError, KnownVaultEntry, LegacyUserEntry, MigrationReport, OsKeyringStore,
+    SecretStore, VaultItemSummary, VaultSession,
 };
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -309,6 +309,27 @@ fn list_vault_items(
 #[tauri::command]
 fn parse_rule_code(code: String) -> serde_json::Value {
     serde_json::to_value(parse_key_len(&code)).unwrap_or_default()
+}
+
+#[tauri::command]
+fn extract_seed_hostname(web_addr: String) -> String {
+    extract_hostname_or_raw(&web_addr)
+}
+
+#[tauri::command]
+fn add_alias_to_item(
+    state: State<'_, Arc<Mutex<DesktopState>>>,
+    id: String,
+    alias_addr: String,
+) -> Result<VaultItemSummary, String> {
+    let mut guard = state.lock().map_err(|_| "状态锁异常".to_string())?;
+    guard.touch();
+    let sess = guard
+        .session
+        .as_ref()
+        .ok_or_else(|| "尚未加载保险库".to_string())?;
+    sess.add_item_alias(&id, &alias_addr, "desktop")
+        .map_err(map_err)
 }
 
 #[tauri::command]
@@ -817,6 +838,8 @@ fn main() {
             lock_vault,
             list_vault_items,
             parse_rule_code,
+            extract_seed_hostname,
+            add_alias_to_item,
             reveal_item_password,
             preview_derived_password,
             copy_item_password,

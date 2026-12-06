@@ -1,4 +1,4 @@
-use serde::{de, Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -24,11 +24,15 @@ impl PasswordMode {
 }
 
 /// 站点条目的非密码元数据（由系统密钥环中的保险库密钥加密保护）。
+/// - `web_addr`: 主网址，作为 KeyMaster 确定性密码派生的唯一基准种子，修改它会改变派生密码。
+/// - `alias_addrs`: 关联网址/别名列表（如 `openwrt.lan` 指向主库 `192.168.19.3`），仅用于自动填充域名匹配与检索，绝不改变派生密码。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ItemMeta {
     pub web_name: String,
     pub web_addr: String,
+    #[serde(default)]
+    pub alias_addrs: Vec<String>,
     pub login_name: String,
     #[serde(default = "default_password_length")]
     pub password_length: String,
@@ -61,6 +65,7 @@ impl Default for ItemMeta {
         Self {
             web_name: String::new(),
             web_addr: String::new(),
+            alias_addrs: Vec::new(),
             login_name: String::new(),
             password_length: default_password_length(),
             allow_spec: String::new(),
@@ -101,16 +106,18 @@ pub struct HistoryEntry {
     pub recorded_at: String,
 }
 
-/// 兼容旧版 `demo.json` 及导出 JSON 的数据结构（同时支持单对象或数组导入）。
+/// 兼容旧版 `demo.json` 及导出 JSON 的数据结构（同时支持单对象或数组导入，兼容 null 字段与 aliasAddrs）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LegacyJsonRecord {
-    #[serde(rename = "enName", default)]
+    #[serde(rename = "enName", default, deserialize_with = "null_to_empty_str")]
     pub en_name: String,
-    #[serde(rename = "cnName", default)]
+    #[serde(rename = "cnName", default, deserialize_with = "null_to_empty_str")]
     pub cn_name: String,
-    #[serde(rename = "webAddr", default)]
+    #[serde(rename = "webAddr", default, deserialize_with = "null_to_empty_str")]
     pub web_addr: String,
-    #[serde(rename = "userID", default)]
+    #[serde(rename = "aliasAddrs", default)]
+    pub alias_addrs: Vec<String>,
+    #[serde(rename = "userID", default, deserialize_with = "null_to_empty_str")]
     pub user_id: String,
     #[serde(
         rename = "updateTime",
@@ -118,15 +125,15 @@ pub struct LegacyJsonRecord {
         deserialize_with = "deserialize_u32_flexible"
     )]
     pub update_time: u32,
-    #[serde(rename = "keyLen", default = "default_password_length")]
+    #[serde(rename = "keyLen", default, deserialize_with = "null_to_empty_str")]
     pub key_len: String,
-    #[serde(rename = "allowSpec", default)]
+    #[serde(rename = "allowSpec", default, deserialize_with = "null_to_empty_str")]
     pub allow_spec: String,
-    #[serde(rename = "keyType", default)]
+    #[serde(rename = "keyType", default, deserialize_with = "null_to_empty_str")]
     pub key_type: String,
-    #[serde(rename = "webIcon", default)]
+    #[serde(rename = "webIcon", default, deserialize_with = "null_to_empty_str")]
     pub web_icon: String,
-    #[serde(rename = "Memo", default)]
+    #[serde(rename = "Memo", default, deserialize_with = "null_to_empty_str")]
     pub memo: String,
 }
 
@@ -141,8 +148,14 @@ impl LegacyJsonRecord {
         ItemMeta {
             web_name: combined_name,
             web_addr: self.web_addr,
+            alias_addrs: self
+                .alias_addrs
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
             login_name: self.user_id,
-            password_length: if self.key_len.trim().is_empty() {
+            password_length: if self.key_len.is_empty() {
                 default_password_length()
             } else {
                 self.key_len
@@ -166,6 +179,7 @@ impl LegacyJsonRecord {
             en_name: item.meta.web_name.clone(),
             cn_name: String::new(),
             web_addr: item.meta.web_addr.clone(),
+            alias_addrs: item.meta.alias_addrs.clone(),
             user_id: item.meta.login_name.clone(),
             update_time: item.meta.update_time,
             key_len: item.meta.password_length.clone(),
@@ -177,28 +191,38 @@ impl LegacyJsonRecord {
     }
 }
 
+fn null_to_empty_str<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
+
+pub fn parse_js_int_or_one(s: &str) -> u32 {
+    let trimmed = s.trim_start();
+    let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return 1;
+    }
+    digits.parse::<u32>().unwrap_or(1).max(1)
+}
+
 fn deserialize_u32_flexible<'de, D>(deserializer: D) -> std::result::Result<u32, D::Error>
 where
     D: Deserializer<'de>,
 {
     #[derive(Deserialize)]
     #[serde(untagged)]
-    enum StrOrNum {
-        Num(u32),
+    enum StrOrNumOrNull {
+        Num(i64),
         Str(String),
+        Null,
     }
 
-    match StrOrNum::deserialize(deserializer)? {
-        StrOrNum::Num(n) => Ok(if n == 0 { 1 } else { n }),
-        StrOrNum::Str(s) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                return Ok(1);
-            }
-            trimmed
-                .parse::<u32>()
-                .map(|n| if n == 0 { 1 } else { n })
-                .map_err(de::Error::custom)
-        }
+    match StrOrNumOrNull::deserialize(deserializer).unwrap_or(StrOrNumOrNull::Null) {
+        StrOrNumOrNull::Num(n) => Ok(if n <= 0 { 1 } else { n as u32 }),
+        StrOrNumOrNull::Str(s) => Ok(parse_js_int_or_one(&s)),
+        StrOrNumOrNull::Null => Ok(1),
     }
 }

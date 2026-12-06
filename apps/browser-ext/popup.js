@@ -96,7 +96,9 @@ async function refreshMatches() {
       item.mode === 'custom'
         ? '固定密码'
         : `${item.meta.passwordLength}·第${item.meta.updateTime}代`;
-    sub.textContent = `${item.meta.loginName} · ${modeTag}`;
+    const aliasCount = item.meta.aliasAddrs?.length || 0;
+    const aliasHint = aliasCount > 0 ? ` (+${aliasCount}别名)` : '';
+    sub.textContent = `${item.meta.loginName} · ${item.meta.webAddr}${aliasHint} · ${modeTag}`;
 
     info.appendChild(title);
     info.appendChild(sub);
@@ -104,11 +106,23 @@ async function refreshMatches() {
     const actions = document.createElement('div');
     actions.className = 'kv-item-actions';
 
-    const copyBtn = document.createElement('button');
-    copyBtn.type = 'button';
-    copyBtn.className = 'kv-btn kv-btn-secondary';
-    copyBtn.textContent = '复制';
-    copyBtn.addEventListener('click', () => handleAutofill(item.id, true));
+    // 当用户通过关键词搜出主库（如 192.168.19.3），可在当前页面（如 openwrt.lan）一键绑定为同站别名并填充
+    if (query && activeTab?.url && /^https?:\/\//i.test(activeTab.url)) {
+      const bindBtn = document.createElement('button');
+      bindBtn.type = 'button';
+      bindBtn.className = 'kv-btn kv-btn-secondary';
+      bindBtn.title = '将当前网页域名绑定为此账号的关联别名并自动填充（不改变原密码）';
+      bindBtn.textContent = '🔗 绑别名';
+      bindBtn.addEventListener('click', () => handleBindAliasAndFill(item.id));
+      actions.appendChild(bindBtn);
+    } else {
+      const copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.className = 'kv-btn kv-btn-secondary';
+      copyBtn.textContent = '复制';
+      copyBtn.addEventListener('click', () => handleAutofill(item.id, true));
+      actions.appendChild(copyBtn);
+    }
 
     const fillBtn = document.createElement('button');
     fillBtn.type = 'button';
@@ -116,7 +130,6 @@ async function refreshMatches() {
     fillBtn.textContent = '⚡ 填充';
     fillBtn.addEventListener('click', () => handleAutofill(item.id, false));
 
-    actions.appendChild(copyBtn);
     actions.appendChild(fillBtn);
 
     card.appendChild(info);
@@ -155,6 +168,34 @@ async function handleAutofill(itemId, copyOnly) {
   }
 
   await injectFillToActiveTab(loginName, password);
+}
+
+async function handleBindAliasAndFill(itemId) {
+  hideAlert();
+  if (!activeTab?.url) {
+    showAlert('无法读取当前网页地址');
+    return;
+  }
+  const inlineMaster = elMasterInput.value;
+  if (!isUnlocked && !inlineMaster) {
+    showAlert('请先在上方输入框填写主密码，即可绑定当前域名并填充');
+    elMasterInput.focus();
+    return;
+  }
+
+  const resp = await sendBg('bind_alias_and_fill', {
+    id: itemId,
+    aliasUrl: activeTab.url,
+    masterPassword: inlineMaster || undefined,
+  });
+
+  if (!resp.ok) {
+    showAlert(resp.error);
+    return;
+  }
+
+  elMasterInput.value = '';
+  await injectFillToActiveTab(resp.data.loginName, resp.data.password);
 }
 
 async function injectFillToActiveTab(loginName, password) {
@@ -264,9 +305,16 @@ document.getElementById('create-form').addEventListener('submit', async (e) => {
     return;
   }
 
+  const rawAliases = document.getElementById('new-alias-addrs')?.value || '';
+  const aliasAddrs = rawAliases
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
   const payload = {
     webName: document.getElementById('new-web-name').value.trim(),
     webAddr: document.getElementById('new-web-addr').value.trim(),
+    aliasAddrs,
     loginName: document.getElementById('new-login-name').value.trim(),
     passwordLength: document.getElementById('new-pwd-len').value.trim() || '811',
     allowSpec: document.getElementById('new-allow-spec').value.trim(),
