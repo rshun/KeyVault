@@ -25,10 +25,10 @@
   <!-- 会话锁定状态 / 当场主密码输入框 -->
   <section id="unlock-bar" class="kv-unlock-bar hidden">
     <div class="kv-unlock-label">
-      <span>🔒 主密码尚未解锁（输入后可当场计算填充）</span>
+      <span id="unlock-hint-text">🔒 主密码尚未解锁（输入后按回车即可解锁并填充）</span>
     </div>
     <div class="kv-unlock-row">
-      <input id="master-pwd-input" type="password" placeholder="输入主密码 (Master Password)..." autocomplete="off" />
+      <input id="master-pwd-input" type="password" placeholder="输入主密码，回车解锁并填充..." autocomplete="off" />
       <button id="btn-unlock-only" type="button" class="kv-btn kv-btn-secondary">解锁</button>
     </div>
   </section>

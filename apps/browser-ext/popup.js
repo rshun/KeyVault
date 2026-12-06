@@ -1,13 +1,17 @@
-import { fillCredentialsIntoPage } from './content.js';
+import { detectVisiblePasswordInput, fillCredentialsIntoPage } from './content.js';
 
 let activeTab = null;
 let isUnlocked = false;
+let currentMatchedItems = [];
+let autoCloseTimer = null;
+let userInteracted = false;
 
 const elSubtitle = document.getElementById('vault-subtitle');
 const elAlert = document.getElementById('alert-box');
 const elUnlockBar = document.getElementById('unlock-bar');
 const elUnlockedBar = document.getElementById('unlocked-bar');
 const elMasterInput = document.getElementById('master-pwd-input');
+const elUnlockBtn = document.getElementById('btn-unlock-only');
 const elSearchInput = document.getElementById('search-input');
 const elMatchHint = document.getElementById('match-hint');
 const elItemList = document.getElementById('item-list');
@@ -32,19 +36,62 @@ function sendBg(action, payload = {}) {
   });
 }
 
+function cancelAutoClose(showStayNotice = false) {
+  if (autoCloseTimer !== null) {
+    clearTimeout(autoCloseTimer);
+    autoCloseTimer = null;
+    if (showStayNotice) {
+      showAlert('✓ 已自动填入网页（已保留此面板）', 'success');
+    }
+  }
+}
+
 function showAlert(msg, type = 'error') {
   elAlert.textContent = msg;
   elAlert.className = `kv-alert ${type}`;
 }
 
+function scheduleAutoClose(msg) {
+  cancelAutoClose();
+  elAlert.innerHTML = '';
+  elAlert.className = 'kv-alert success kv-alert-row';
+
+  const span = document.createElement('span');
+  span.textContent = msg;
+
+  const stayBtn = document.createElement('button');
+  stayBtn.type = 'button';
+  stayBtn.className = 'kv-alert-action';
+  stayBtn.textContent = '留在此面板';
+  stayBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    userInteracted = true;
+    cancelAutoClose(true);
+  });
+
+  elAlert.appendChild(span);
+  elAlert.appendChild(stayBtn);
+
+  autoCloseTimer = setTimeout(() => {
+    window.close();
+  }, 550);
+}
+
 function hideAlert() {
+  cancelAutoClose();
   elAlert.className = 'kv-alert hidden';
+}
+
+function updateUnlockActionUi() {
+  const isSingleUrlMatch = !elSearchInput.value.trim() && currentMatchedItems.length === 1;
+  elUnlockBtn.textContent = isSingleUrlMatch ? '解锁并填充' : '解锁';
 }
 
 function updateLockUi(unlocked) {
   isUnlocked = Boolean(unlocked);
   elUnlockBar.classList.toggle('hidden', isUnlocked);
   elUnlockedBar.classList.toggle('hidden', !isUnlocked);
+  updateUnlockActionUi();
   if (!isUnlocked) {
     setTimeout(() => elMasterInput.focus(), 40);
   }
@@ -55,7 +102,26 @@ async function getCurrentTab() {
   return tabs[0] || null;
 }
 
-async function refreshMatches() {
+function canScriptActiveTab() {
+  return Boolean(activeTab?.id && activeTab?.url && /^(https?|file):/i.test(activeTab.url));
+}
+
+async function pageHasVisiblePasswordInput() {
+  if (!canScriptActiveTab()) {
+    return false;
+  }
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId: activeTab.id },
+      func: detectVisiblePasswordInput,
+    });
+    return Boolean(results?.[0]?.result?.hasPasswordInput);
+  } catch (_) {
+    return false;
+  }
+}
+
+async function refreshMatches({ tryAutoFill = false } = {}) {
   const query = elSearchInput.value.trim();
   const url = activeTab?.url || '';
   const resp = await sendBg('match_url', { url, query });
@@ -63,8 +129,9 @@ async function refreshMatches() {
     showAlert(resp.error);
     return;
   }
-  updateLockUi(resp.data.unlocked);
   const items = resp.data.items || [];
+  currentMatchedItems = query ? [] : items;
+  updateLockUi(resp.data.unlocked);
 
   elMatchHint.textContent = query
     ? `关键词「${query}」找到 ${items.length} 条记录`
@@ -136,11 +203,24 @@ async function refreshMatches() {
     card.appendChild(actions);
     elItemList.appendChild(card);
   }
+
+  // 点击扩展图标打开面板时：若已解锁、唯一匹配且当前网页存在可见密码框，则立即自动填充并收起
+  if (tryAutoFill && !userInteracted && !query && isUnlocked && items.length === 1) {
+    const hasPwdInput = await pageHasVisiblePasswordInput();
+    if (userInteracted) {
+      return;
+    }
+    if (hasPwdInput) {
+      await handleAutofill(items[0].id, false, { isAuto: true });
+    } else if (canScriptActiveTab()) {
+      elMatchHint.textContent = '当前网页匹配到 1 条记录（页面无可见密码框，未自动填入）';
+    }
+  }
 }
 
-async function handleAutofill(itemId, copyOnly) {
+async function handleAutofill(itemId, copyOnly, options = {}) {
   hideAlert();
-  const inlineMaster = elMasterInput.value;
+  const inlineMaster = options.inlineMasterOverride ?? elMasterInput.value;
   if (!isUnlocked && !inlineMaster) {
     showAlert('请先在上方输入框填写主密码，即可当场计算并填入网页');
     elMasterInput.focus();
@@ -154,10 +234,17 @@ async function handleAutofill(itemId, copyOnly) {
 
   if (!resp.ok) {
     showAlert(resp.error);
+    if (!isUnlocked) {
+      elMasterInput.focus();
+      elMasterInput.select();
+    }
     return;
   }
 
   elMasterInput.value = '';
+  if (typeof resp.data.unlocked === 'boolean') {
+    updateLockUi(resp.data.unlocked);
+  }
   const { loginName, password } = resp.data;
 
   if (copyOnly) {
@@ -167,7 +254,7 @@ async function handleAutofill(itemId, copyOnly) {
     return;
   }
 
-  await injectFillToActiveTab(loginName, password);
+  await injectFillToActiveTab(loginName, password, { isAuto: Boolean(options.isAuto) });
 }
 
 async function handleBindAliasAndFill(itemId) {
@@ -195,10 +282,13 @@ async function handleBindAliasAndFill(itemId) {
   }
 
   elMasterInput.value = '';
+  if (typeof resp.data.unlocked === 'boolean') {
+    updateLockUi(resp.data.unlocked);
+  }
   await injectFillToActiveTab(resp.data.loginName, resp.data.password);
 }
 
-async function injectFillToActiveTab(loginName, password) {
+async function injectFillToActiveTab(loginName, password, { isAuto = false } = {}) {
   if (!activeTab?.id) {
     showAlert('无法访问当前浏览器标签页');
     return;
@@ -212,22 +302,26 @@ async function injectFillToActiveTab(loginName, password) {
     });
     const outcome = results?.[0]?.result;
     if (outcome?.filled) {
-      showAlert('✓ 已成功自动填入网页！', 'success');
-      setTimeout(() => window.close(), 650);
-    } else {
+      const accountLabel = loginName ? `（${loginName}）` : '';
+      scheduleAutoClose(
+        isAuto ? `✓ 已自动填入网页${accountLabel}` : `✓ 已成功自动填入网页${accountLabel}`
+      );
+    } else if (!isAuto) {
       await navigator.clipboard.writeText(password);
       showAlert(
         `${outcome?.reason || '未找到密码框'}，已自动将密码复制到剪贴板供直接粘贴`,
         'success'
       );
     }
-  } catch (err) {
-    await navigator.clipboard.writeText(password);
-    showAlert('当前特殊页面限制脚本注入，密码已自动复制到剪贴板！', 'success');
+  } catch (_) {
+    if (!isAuto) {
+      await navigator.clipboard.writeText(password);
+      showAlert('当前特殊页面限制脚本注入，密码已自动复制到剪贴板！', 'success');
+    }
   }
 }
 
-async function refreshStatusAndMatches() {
+async function refreshStatusAndMatches({ tryAutoFill = false } = {}) {
   const statusResp = await sendBg('status');
   if (!statusResp.ok) {
     elSubtitle.textContent = '未连接本机宿主';
@@ -242,10 +336,12 @@ async function refreshStatusAndMatches() {
 
   elSubtitle.textContent = statusResp.data.vaultName || '已就绪';
   updateLockUi(statusResp.data.unlocked);
-  await refreshMatches();
+  await refreshMatches({ tryAutoFill });
 }
 
 function switchTab(mode) {
+  userInteracted = true;
+  cancelAutoClose();
   const isFill = mode === 'fill';
   tabFill.classList.toggle('active', isFill);
   tabCreate.classList.toggle('active', !isFill);
@@ -265,38 +361,74 @@ function switchTab(mode) {
   }
 }
 
-tabFill.addEventListener('click', () => switchTab('fill'));
-tabCreate.addEventListener('click', () => switchTab('create'));
-
-document.getElementById('btn-unlock-only').addEventListener('click', async () => {
+async function handleUnlockSubmit() {
   hideAlert();
   const pwd = elMasterInput.value;
   if (!pwd) {
     showAlert('请输入主密码');
+    elMasterInput.focus();
     return;
   }
+
+  const query = elSearchInput.value.trim();
+  if (!query && currentMatchedItems.length === 1 && (await pageHasVisiblePasswordInput())) {
+    await handleAutofill(currentMatchedItems[0].id, false, {
+      inlineMasterOverride: pwd,
+      isAuto: true,
+    });
+    return;
+  }
+
   const resp = await sendBg('unlock', { masterPassword: pwd });
   if (!resp.ok) {
     showAlert(resp.error);
+    elMasterInput.focus();
+    elMasterInput.select();
     return;
   }
   elMasterInput.value = '';
-  showAlert('主密码验证通过，会话已解锁', 'success');
-  await refreshStatusAndMatches();
+  showAlert(
+    currentMatchedItems.length > 1
+      ? '主密码验证通过，请点选下方要填充的账号'
+      : '主密码验证通过，会话已解锁',
+    'success'
+  );
+  await refreshStatusAndMatches({ tryAutoFill: false });
+}
+
+tabFill.addEventListener('click', () => switchTab('fill'));
+tabCreate.addEventListener('click', () => switchTab('create'));
+
+elUnlockBtn.addEventListener('click', handleUnlockSubmit);
+elMasterInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    handleUnlockSubmit();
+  }
 });
 
 document.getElementById('btn-lock').addEventListener('click', async () => {
+  userInteracted = true;
+  cancelAutoClose();
   await sendBg('lock');
   hideAlert();
-  await refreshStatusAndMatches();
+  await refreshStatusAndMatches({ tryAutoFill: false });
+});
+
+elSearchInput.addEventListener('focus', () => {
+  userInteracted = true;
+  cancelAutoClose();
 });
 
 elSearchInput.addEventListener('input', () => {
-  refreshMatches();
+  userInteracted = true;
+  cancelAutoClose();
+  refreshMatches({ tryAutoFill: false });
 });
 
 document.getElementById('create-form').addEventListener('submit', async (e) => {
   e.preventDefault();
+  userInteracted = true;
   hideAlert();
   const inlineMaster = elMasterInput.value;
   if (!isUnlocked && !inlineMaster) {
@@ -330,10 +462,13 @@ document.getElementById('create-form').addEventListener('submit', async (e) => {
   }
 
   elMasterInput.value = '';
+  if (typeof resp.data.unlocked === 'boolean') {
+    updateLockUi(resp.data.unlocked);
+  }
   await injectFillToActiveTab(resp.data.loginName, resp.data.password);
 });
 
 (async () => {
   activeTab = await getCurrentTab();
-  await refreshStatusAndMatches();
+  await refreshStatusAndMatches({ tryAutoFill: true });
 })();

@@ -164,6 +164,19 @@ fn handle_action(state: &mut HostState, action: &str, payload: &Value) -> Result
                 "autoLockMinutes": auto_lock
             }))
         }
+        "ping" => {
+            state.reload_config();
+            state.enforce_auto_lock();
+            let unlocked = state
+                .session
+                .as_ref()
+                .map(VaultSession::is_master_unlocked)
+                .unwrap_or(false);
+            Ok(json!({
+                "unlocked": unlocked,
+                "autoLockMinutes": state.config.auto_lock_minutes
+            }))
+        }
         "unlock" => {
             let master_pwd = Zeroizing::new(
                 payload
@@ -177,7 +190,11 @@ fn handle_action(state: &mut HostState, action: &str, payload: &Value) -> Result
             }
             let sess = state.ensure_vault_loaded()?;
             sess.unlock_master(&master_pwd)?;
-            Ok(json!({ "unlocked": true }))
+            let auto_lock = state.config.auto_lock_minutes;
+            Ok(json!({
+                "unlocked": true,
+                "autoLockMinutes": auto_lock
+            }))
         }
         "lock" => {
             if let Some(sess) = state.session.as_mut() {
@@ -194,8 +211,11 @@ fn handle_action(state: &mut HostState, action: &str, payload: &Value) -> Result
             } else {
                 sess.match_items_by_url(url)?
             };
+            let unlocked = sess.is_master_unlocked();
+            let auto_lock = state.config.auto_lock_minutes;
             Ok(json!({
-                "unlocked": sess.is_master_unlocked(),
+                "unlocked": unlocked,
+                "autoLockMinutes": auto_lock,
                 "items": items
             }))
         }
@@ -211,7 +231,8 @@ fn handle_action(state: &mut HostState, action: &str, payload: &Value) -> Result
                 .filter(|s| !s.is_empty())
                 .map(|s| Zeroizing::new(s.to_string()));
 
-            let auto_lock_zero = state.config.auto_lock_minutes == 0;
+            state.reload_config();
+            let auto_lock = state.config.auto_lock_minutes;
             let sess = state.ensure_vault_loaded()?;
             if !sess.is_master_unlocked() {
                 if let Some(mp) = inline_master {
@@ -223,15 +244,18 @@ fn handle_action(state: &mut HostState, action: &str, payload: &Value) -> Result
 
             let summary = sess.get_item(id)?;
             let pwd = sess.resolve_item_password(id)?;
-            if auto_lock_zero {
+            if auto_lock == 0 {
                 sess.lock_master();
             }
+            let unlocked = sess.is_master_unlocked();
 
             Ok(json!({
                 "id": summary.id,
                 "webName": summary.meta.web_name,
                 "loginName": summary.meta.login_name,
-                "password": &*pwd
+                "password": &*pwd,
+                "unlocked": unlocked,
+                "autoLockMinutes": auto_lock
             }))
         }
         "bind_alias_and_fill" => {
@@ -251,7 +275,8 @@ fn handle_action(state: &mut HostState, action: &str, payload: &Value) -> Result
                 .filter(|s| !s.is_empty())
                 .map(|s| Zeroizing::new(s.to_string()));
 
-            let auto_lock_zero = state.config.auto_lock_minutes == 0;
+            state.reload_config();
+            let auto_lock = state.config.auto_lock_minutes;
             let sess = state.ensure_vault_loaded()?;
             if !sess.is_master_unlocked() {
                 if let Some(mp) = inline_master {
@@ -263,16 +288,19 @@ fn handle_action(state: &mut HostState, action: &str, payload: &Value) -> Result
 
             let updated = sess.add_item_alias(id, alias_url, "browser_ext")?;
             let pwd = sess.resolve_item_password(id)?;
-            if auto_lock_zero {
+            if auto_lock == 0 {
                 sess.lock_master();
             }
+            let unlocked = sess.is_master_unlocked();
 
             Ok(json!({
                 "id": updated.id,
                 "webName": updated.meta.web_name,
                 "aliasAddrs": updated.meta.alias_addrs,
                 "loginName": updated.meta.login_name,
-                "password": &*pwd
+                "password": &*pwd,
+                "unlocked": unlocked,
+                "autoLockMinutes": auto_lock
             }))
         }
         "create_and_fill" => {
@@ -282,7 +310,8 @@ fn handle_action(state: &mut HostState, action: &str, payload: &Value) -> Result
                 .filter(|s| !s.is_empty())
                 .map(|s| Zeroizing::new(s.to_string()));
 
-            let auto_lock_zero = state.config.auto_lock_minutes == 0;
+            state.reload_config();
+            let auto_lock = state.config.auto_lock_minutes;
             let sess = state.ensure_vault_loaded()?;
             if !sess.is_master_unlocked() {
                 if let Some(mp) = inline_master {
@@ -353,14 +382,17 @@ fn handle_action(state: &mut HostState, action: &str, payload: &Value) -> Result
 
             let created = sess.create_derived_item(meta, "browser_ext")?;
             let pwd = sess.resolve_item_password(&created.id)?;
-            if auto_lock_zero {
+            if auto_lock == 0 {
                 sess.lock_master();
             }
+            let unlocked = sess.is_master_unlocked();
 
             Ok(json!({
                 "item": created,
                 "loginName": created.meta.login_name,
-                "password": &*pwd
+                "password": &*pwd,
+                "unlocked": unlocked,
+                "autoLockMinutes": auto_lock
             }))
         }
         _ => Err(KeyVaultError::InvalidInput(format!("未知指令: {action}"))),
@@ -419,5 +451,45 @@ mod tests {
         let decoded: Value = serde_json::from_slice(&decoded_bytes).unwrap();
         assert_eq!(decoded["request_id"], 42);
         assert_eq!(decoded["action"], "status");
+    }
+
+    #[test]
+    fn ping_preserves_idle_timer_and_enforces_auto_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "keyvault_nm_ping_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault_path = dir.join("test.keyvault.db");
+        let sess = VaultSession::create_new(
+            &vault_path,
+            "VaultSecret_Placeholder",
+            "MasterPassword_Placeholder",
+        )
+        .unwrap();
+        assert!(sess.is_master_unlocked());
+
+        let initial_activity = Instant::now() - Duration::from_secs(10);
+        let mut state = HostState {
+            config: AppLocalConfig {
+                auto_lock_minutes: 1,
+                ..Default::default()
+            },
+            session: Some(sess),
+            last_activity: initial_activity,
+        };
+
+        state.enforce_auto_lock();
+        assert!(state.session.as_ref().unwrap().is_master_unlocked());
+        // 确保未重置空闲计时起点
+        assert_eq!(state.last_activity, initial_activity);
+
+        // 模拟空闲超过 1 分钟后触发自动锁定
+        state.last_activity = Instant::now() - Duration::from_secs(61);
+        state.enforce_auto_lock();
+        assert!(!state.session.as_ref().unwrap().is_master_unlocked());
     }
 }
