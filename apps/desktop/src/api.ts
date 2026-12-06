@@ -22,6 +22,7 @@ export interface VaultItemSummary {
   mode: PasswordMode;
   meta: ItemMeta;
   hasCustomPassword: boolean;
+  hasTotp: boolean;
   isDeleted: boolean;
   createdAt: string;
   updatedAt: string;
@@ -35,7 +36,15 @@ export interface HistoryEntry {
   mode: PasswordMode;
   meta: ItemMeta;
   hasCustomPassword: boolean;
+  hasTotp: boolean;
   recordedAt: string;
+}
+
+export interface TotpCode {
+  code: string;
+  remainingSeconds: number;
+  period: number;
+  digits: number;
 }
 
 export interface KnownVaultEntry {
@@ -123,13 +132,31 @@ export const kvApi = {
   addAliasToItem: (id: string, aliasAddr: string) =>
     invoke<VaultItemSummary>('add_alias_to_item', { id, aliasAddr }),
   revealItemPassword: (id: string) => invoke<string>('reveal_item_password', { id }),
+  getItemTotp: (id: string) => invoke<TotpCode>('get_item_totp', { id }),
+  copyItemTotp: (id: string) => invoke<number>('copy_item_totp', { id }),
   copyItemPassword: (id: string) => invoke<number>('copy_item_password', { id }),
   copyPlainText: (text: string) => invoke<void>('copy_plain_text', { text }),
   clearClipboardNow: () => invoke<void>('clear_clipboard_now'),
-  saveDerivedItem: (id: string | null, meta: ItemMeta) =>
-    invoke<VaultItemSummary>('save_derived_item', { id, meta }),
-  saveCustomItem: (id: string | null, meta: ItemMeta, customPassword?: string) =>
-    invoke<VaultItemSummary>('save_custom_item', { id, meta, customPassword }),
+  saveDerivedItem: (
+    id: string | null,
+    meta: ItemMeta,
+    totpSecret?: string,
+    clearTotp?: boolean
+  ) => invoke<VaultItemSummary>('save_derived_item', { id, meta, totpSecret, clearTotp }),
+  saveCustomItem: (
+    id: string | null,
+    meta: ItemMeta,
+    customPassword?: string,
+    totpSecret?: string,
+    clearTotp?: boolean
+  ) =>
+    invoke<VaultItemSummary>('save_custom_item', {
+      id,
+      meta,
+      customPassword,
+      totpSecret,
+      clearTotp,
+    }),
   rotateItem: (id: string) => invoke<VaultItemSummary>('rotate_item', { id }),
   deleteItem: (id: string) => invoke<void>('delete_item', { id }),
   restoreItem: (id: string) => invoke<VaultItemSummary>('restore_item', { id }),

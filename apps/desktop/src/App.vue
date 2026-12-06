@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue';
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import {
@@ -11,6 +11,7 @@ import {
   type KnownVaultEntry,
   type LegacyUserEntry,
   type PasswordMode,
+  type TotpCode,
   type VaultItemSummary,
 } from './api';
 
@@ -19,6 +20,7 @@ type ViewMode = 'split' | 'table';
 type OnboardTab = 'create' | 'bind' | 'migrate';
 
 const stage = ref<'loading' | 'onboarding' | 'unlock' | 'main'>('loading');
+const isUnlocked = ref(false);
 const onboardTab = ref<OnboardTab>('create');
 const viewMode = ref<ViewMode>('split');
 const navFilter = ref<NavFilter>('all');
@@ -43,6 +45,10 @@ const unlockMasterPwd = ref('');
 const unlockError = ref('');
 
 const revealedPassword = ref<string | null>(null);
+const activeTotp = ref<TotpCode | null>(null);
+const totpError = ref('');
+let totpTimer: ReturnType<typeof setInterval> | null = null;
+let totpFetchSeq = 0;
 const quickAliasInput = ref('');
 const showEditModal = ref(false);
 const showSettingsModal = ref(false);
@@ -81,6 +87,9 @@ const editForm = reactive<{
   id: string | null;
   mode: PasswordMode;
   customPassword: string;
+  hasTotp: boolean;
+  totpInput: string;
+  clearTotp: boolean;
   aliasText: string;
   alpha: number;
   digit: number;
@@ -90,6 +99,9 @@ const editForm = reactive<{
   id: null,
   mode: 'derived',
   customPassword: '',
+  hasTotp: false,
+  totpInput: '',
+  clearTotp: false,
   aliasText: '',
   alpha: 8,
   digit: 1,
@@ -180,12 +192,79 @@ function formatPartsToRuleCode(alpha: number, digit: number, spec: number): stri
 
 function applyBootstrap(boot: BootstrapPayload) {
   stage.value = boot.stage;
+  isUnlocked.value = boot.unlocked;
   activeVault.value = boot.activeVault;
   knownVaults.value = boot.knownVaults;
   appConfig.value = boot.config;
+  if (!boot.unlocked || boot.stage !== 'main') {
+    stopTotpRefresh();
+  }
   if (boot.notice) {
     notify(boot.notice);
   }
+}
+
+function formatTotpCode(code: string): string {
+  if (code.length === 6) return `${code.slice(0, 3)} ${code.slice(3)}`;
+  if (code.length === 8) return `${code.slice(0, 4)} ${code.slice(4)}`;
+  if (code.length === 7) return `${code.slice(0, 3)} ${code.slice(3)}`;
+  return code;
+}
+
+function stopTotpRefresh() {
+  totpFetchSeq += 1;
+  if (totpTimer !== null) {
+    clearInterval(totpTimer);
+    totpTimer = null;
+  }
+  activeTotp.value = null;
+  totpError.value = '';
+}
+
+async function fetchActiveTotp(itemId: string) {
+  const seq = ++totpFetchSeq;
+  try {
+    const res = await kvApi.getItemTotp(itemId);
+    if (seq !== totpFetchSeq || selectedItem.value?.id !== itemId || !isUnlocked.value) {
+      return;
+    }
+    activeTotp.value = res;
+    totpError.value = '';
+  } catch (err) {
+    if (seq !== totpFetchSeq) return;
+    activeTotp.value = null;
+    totpError.value = String(err);
+  }
+}
+
+function syncTotpWatcher() {
+  stopTotpRefresh();
+  const item = selectedItem.value;
+  if (stage.value !== 'main' || !isUnlocked.value || !item || !item.hasTotp || item.isDeleted) {
+    return;
+  }
+  const targetId = item.id;
+  void fetchActiveTotp(targetId);
+  totpTimer = setInterval(() => {
+    if (
+      stage.value !== 'main' ||
+      !isUnlocked.value ||
+      selectedItem.value?.id !== targetId ||
+      !selectedItem.value?.hasTotp ||
+      selectedItem.value?.isDeleted
+    ) {
+      stopTotpRefresh();
+      return;
+    }
+    if (!activeTotp.value || activeTotp.value.remainingSeconds <= 1) {
+      void fetchActiveTotp(targetId);
+    } else {
+      activeTotp.value = {
+        ...activeTotp.value,
+        remainingSeconds: activeTotp.value.remainingSeconds - 1,
+      };
+    }
+  }, 1000);
 }
 
 async function refreshVaultData() {
@@ -230,6 +309,20 @@ const selectedItem = computed(
 
 const selectedRuleParts = computed(() =>
   parseRuleToParts(selectedItem.value?.meta.passwordLength || '811')
+);
+
+watch(
+  [
+    stage,
+    isUnlocked,
+    () => selectedItem.value?.id,
+    () => selectedItem.value?.hasTotp,
+    () => selectedItem.value?.isDeleted,
+    () => selectedItem.value?.updatedAt,
+  ],
+  () => {
+    syncTotpWatcher();
+  }
 );
 
 async function selectNav(filter: NavFilter) {
@@ -358,6 +451,7 @@ async function submitUnlock() {
 
 async function handleLock() {
   revealedPassword.value = null;
+  stopTotpRefresh();
   const boot = await kvApi.lockVault();
   applyBootstrap(boot);
 }
@@ -393,6 +487,19 @@ async function handleCopyPassword(item: VaultItemSummary) {
       clearSecs > 0
         ? `已复制「${item.meta.webName}」密码 · ${clearSecs}秒后自动清空剪贴板`
         : `已复制「${item.meta.webName}」密码`
+    );
+  } catch (err) {
+    notify(String(err));
+  }
+}
+
+async function handleCopyTotp(item: VaultItemSummary) {
+  try {
+    const clearSecs = await kvApi.copyItemTotp(item.id);
+    notify(
+      clearSecs > 0
+        ? `已复制「${item.meta.webName}」2FA 验证码 · ${clearSecs}秒后自动清空剪贴板`
+        : `已复制「${item.meta.webName}」2FA 验证码`
     );
   } catch (err) {
     notify(String(err));
@@ -491,6 +598,9 @@ function openCreateItemModal() {
   editForm.id = null;
   editForm.mode = 'derived';
   editForm.customPassword = '';
+  editForm.hasTotp = false;
+  editForm.totpInput = '';
+  editForm.clearTotp = false;
   editForm.aliasText = '';
   editForm.alpha = 8;
   editForm.digit = 1;
@@ -517,6 +627,9 @@ function openEditItemModal(item: VaultItemSummary) {
   editForm.id = item.id;
   editForm.mode = item.mode;
   editForm.customPassword = '';
+  editForm.hasTotp = Boolean(item.hasTotp);
+  editForm.totpInput = '';
+  editForm.clearTotp = false;
   editForm.aliasText = (item.meta.aliasAddrs || []).join(', ');
   editForm.alpha = parts.alpha;
   editForm.digit = parts.digit;
@@ -550,20 +663,27 @@ async function submitSaveItem() {
     .filter(Boolean);
 
   try {
+    const totpSecret = editForm.clearTotp ? undefined : editForm.totpInput.trim() || undefined;
+    const clearTotp = editForm.clearTotp || undefined;
     let saved: VaultItemSummary;
     if (editForm.mode === 'derived') {
-      saved = await kvApi.saveDerivedItem(editForm.id, editForm.meta);
+      saved = await kvApi.saveDerivedItem(editForm.id, editForm.meta, totpSecret, clearTotp);
     } else {
       saved = await kvApi.saveCustomItem(
         editForm.id,
         editForm.meta,
-        editForm.customPassword || undefined
+        editForm.customPassword || undefined,
+        totpSecret,
+        clearTotp
       );
     }
     editForm.customPassword = '';
+    editForm.totpInput = '';
+    editForm.clearTotp = false;
     showEditModal.value = false;
     await refreshVaultData();
     selectedId.value = saved.id;
+    syncTotpWatcher();
     notify('保存成功');
   } catch (err) {
     notify(String(err), 4000);
@@ -725,6 +845,7 @@ onMounted(async () => {
   unlistenFns.push(
     await listen('vault://auto-locked', async () => {
       revealedPassword.value = null;
+      stopTotpRefresh();
       const boot = await kvApi.bootstrap();
       applyBootstrap(boot);
       notify('保险库已自动锁定并擦除内存中的主密码');
@@ -739,6 +860,7 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  stopTotpRefresh();
   for (const fn of unlistenFns) fn();
 });
 </script>
@@ -1220,6 +1342,7 @@ onUnmounted(() => {
                     {{ it.meta.webName }}
                   </span>
                   <span v-if="it.meta.favorite">⭐</span>
+                  <span v-if="it.hasTotp" class="kv-badge">2FA</span>
                   <span v-if="it.meta.aliasAddrs?.length" class="kv-badge">
                     +{{ it.meta.aliasAddrs.length }}别名
                   </span>
@@ -1276,10 +1399,11 @@ onUnmounted(() => {
                   <span class="kv-badge">
                     {{
                       selectedItem.mode === 'derived'
-                        ? '⚡ KeyMaster 实时派生 (零落盘)'
+                        ? '⚡ KeyMaster 算法派生 (零落盘)'
                         : '🔐 自定义固定密码 (主密码独立加密)'
                     }}
                   </span>
+                  <span v-if="selectedItem.hasTotp" class="kv-badge">🛡️ 已启用 2FA</span>
                 </div>
                 <div style="margin-top: 5px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
                   <span style="font-size: 11px; color: var(--muted)">主网址(派生基准):</span>
@@ -1433,6 +1557,57 @@ onUnmounted(() => {
                   </button>
                 </div>
               </div>
+            </div>
+
+            <!-- 两步验证（2FA / TOTP）只读实时卡片 -->
+            <div
+              v-if="selectedItem.hasTotp && !selectedItem.isDeleted"
+              style="
+                border: 1px solid var(--border);
+                border-radius: 12px;
+                background: var(--bg);
+                padding: 12px 14px;
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 12px;
+              "
+            >
+              <div>
+                <div style="font-size: 11px; color: var(--muted); display: flex; align-items: center; gap: 8px">
+                  <span>两步验证（2FA / TOTP）</span>
+                  <span v-if="isUnlocked && activeTotp" class="kv-badge kv-mono">
+                    剩余 {{ activeTotp.remainingSeconds }}s / {{ activeTotp.period }}s
+                  </span>
+                </div>
+                <div
+                  v-if="!isUnlocked"
+                  style="font-size: 13px; color: var(--muted); margin-top: 4px"
+                >
+                  🔒 解锁主密码后显示实时动态验证码
+                </div>
+                <div
+                  v-else-if="totpError"
+                  style="font-size: 12px; color: var(--danger); margin-top: 4px"
+                >
+                  {{ totpError }}
+                </div>
+                <div
+                  v-else
+                  class="kv-mono"
+                  style="font-size: 20px; font-weight: 700; margin-top: 3px; letter-spacing: 1.5px; color: var(--primary)"
+                >
+                  {{ activeTotp ? formatTotpCode(activeTotp.code) : '计算中...' }}
+                </div>
+              </div>
+              <button
+                v-if="isUnlocked && !totpError"
+                type="button"
+                class="kv-btn kv-btn-primary"
+                @click="handleCopyTotp(selectedItem)"
+              >
+                复制验证码
+              </button>
             </div>
 
             <!-- KeyMaster 派生规则只读面板 -->
@@ -1591,7 +1766,9 @@ onUnmounted(() => {
                 "
               >
                 <td style="font-weight: 600">
-                  {{ it.meta.webName }} <span v-if="it.meta.favorite">⭐</span>
+                  {{ it.meta.webName }}
+                  <span v-if="it.meta.favorite">⭐</span>
+                  <span v-if="it.hasTotp" class="kv-badge" style="margin-left: 4px">2FA</span>
                 </td>
                 <td class="kv-mono" style="color: var(--muted)">
                   {{ it.meta.webAddr }}
@@ -1825,6 +2002,43 @@ onUnmounted(() => {
         </template>
 
         <div>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px">
+            <label style="font-size: 12px; color: var(--muted)">
+              两步验证 2FA / TOTP 密钥（可选，支持 Base32 密钥或 otpauth:// 链接；{{
+                editForm.hasTotp ? '已配置，留空保持不变' : '留空表示不启用'
+              }}）
+            </label>
+            <button
+              v-if="editForm.hasTotp"
+              type="button"
+              class="kv-btn"
+              :class="{ 'kv-btn-danger': !editForm.clearTotp }"
+              style="padding: 3px 8px; font-size: 11px; flex-shrink: 0"
+              @click="
+                editForm.clearTotp = !editForm.clearTotp;
+                if (editForm.clearTotp) editForm.totpInput = '';
+              "
+            >
+              {{ editForm.clearTotp ? '撤销清除' : '清除 2FA' }}
+            </button>
+          </div>
+          <input
+            v-model="editForm.totpInput"
+            type="password"
+            class="kv-input kv-mono"
+            style="margin-top: 4px"
+            :disabled="editForm.clearTotp"
+            :placeholder="
+              editForm.clearTotp
+                ? '保存时将清除当前记录的 2FA 密钥'
+                : editForm.hasTotp
+                  ? '已绑定 2FA（输入新 Base32 / otpauth:// 可覆盖，留空保持不变）'
+                  : '粘贴 Base32 密钥或 otpauth://totp/... 链接'
+            "
+          />
+        </div>
+
+        <div>
           <label style="font-size: 12px; color: var(--muted)">备注 (Memo)</label>
           <input v-model="editForm.meta.memo" class="kv-input" style="margin-top: 4px" />
         </div>
@@ -1959,7 +2173,7 @@ onUnmounted(() => {
           <div style="font-size: 12px">
             <div style="font-weight: 600">🔑 主密码管理</div>
             <div style="color: var(--muted); font-size: 11px; margin-top: 2px">
-              修改主密码并自动重新加密所有自定义固定密码记录
+              修改主密码并自动重新加密所有自定义固定密码与 2FA 密钥
             </div>
           </div>
           <button type="button" class="kv-btn" @click="openChangeMasterModal">
@@ -1984,7 +2198,7 @@ onUnmounted(() => {
     <div class="kv-card-modal" style="max-width: 460px">
       <h3 style="font-size: 16px; font-weight: 700; margin-bottom: 8px">修改主密码</h3>
       <p style="font-size: 12px; color: var(--muted); margin-bottom: 14px; line-height: 1.5">
-        • <strong>自定义固定密码记录</strong>：将在单个数据库事务内自动用新主密码重新加密，原密码不变；<br />
+        • <strong>自定义固定密码与 2FA 密钥</strong>：将在单个数据库事务内自动用新主密码重新加密；<br />
         • <strong>KeyMaster 算法派生记录</strong>：修改后将立即基于新主密码实时计算各网站密码。
       </p>
 
@@ -2052,7 +2266,7 @@ onUnmounted(() => {
       <p style="font-size: 12px; color: var(--muted); margin-bottom: 14px; line-height: 1.5">
         适用于建库/迁移时手滑输错主密码的场景。需验证您的<strong>保险库密钥（原配置文件密码）</strong>：<br />
         • 所有 <strong>KeyMaster 算法派生记录</strong> 100% 无损保留；<br />
-        • 若有使用旧主密码加密的自定义固定密码记录，其旧密文将被清空，重置后需重新填写该固定密码。
+        • 若有使用旧主密码加密的自定义固定密码或 2FA 密钥，其旧密文将被清空，重置后需重新填写。
       </p>
 
       <form style="display: flex; flex-direction: column; gap: 11px" @submit.prevent="submitResetMaster">

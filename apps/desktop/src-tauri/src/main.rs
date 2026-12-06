@@ -4,7 +4,7 @@ use keyvault_core::{
     derive_site_password, extract_hostname_or_raw, list_legacy_users, migrate_legacy_vault_db,
     parse_key_len, register_chrome_and_edge_host, AppLocalConfig, DeriveParams, HistoryEntry,
     ItemMeta, KeyVaultError, KnownVaultEntry, LegacyUserEntry, MigrationReport, OsKeyringStore,
-    SecretStore, VaultItemSummary, VaultSession,
+    SecretStore, TotpCode, TotpUpdate, VaultItemSummary, VaultSession,
 };
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -308,7 +308,7 @@ fn change_master_password(
     let reencrypted = sess.change_master_password(&cur, &next).map_err(map_err)?;
     guard.touch();
     let msg = if reencrypted > 0 {
-        format!("主密码修改成功！已自动为您重新加密 {reencrypted} 条自定义固定密码记录")
+        format!("主密码修改成功！已自动为您重新加密 {reencrypted} 条自定义固定密码 / 两步验证（2FA）记录")
     } else {
         "主密码修改成功！所有派生记录已切换为按新主密码实时计算".to_string()
     };
@@ -333,7 +333,7 @@ fn reset_master_password(
         .map_err(map_err)?;
     guard.touch();
     let msg = if cleared > 0 {
-        format!("主密码已重置并解锁（另有 {cleared} 条自定义固定密码因缺少原主密码已清空密文，请重新设置其密码）")
+        format!("主密码已重置并解锁（另有 {cleared} 条含固定密码或 2FA 密钥的记录因缺少原主密码已清空相关密文，请重新设置）")
     } else {
         "主密码校验指纹已重置并成功解锁！所有 KeyMaster 派生记录均无损保留".to_string()
     };
@@ -439,33 +439,34 @@ fn preview_derived_password(
     Ok((*pwd).clone())
 }
 
-#[tauri::command]
-fn copy_item_password(
-    app: AppHandle,
-    state: State<'_, Arc<Mutex<DesktopState>>>,
-    id: String,
-) -> Result<u32, String> {
-    let (pwd, clear_secs) = {
-        let mut guard = state.lock().map_err(|_| "状态锁异常".to_string())?;
-        guard.touch();
-        let secs = guard.config.clipboard_clear_seconds;
-        let sess = guard
-            .session
-            .as_ref()
-            .ok_or_else(|| "尚未加载保险库".to_string())?;
-        let resolved = sess.resolve_item_password(&id).map_err(map_err)?;
-        guard.last_copied_secret = Some(resolved.clone());
-        (resolved, secs)
-    };
+fn resolve_totp_update(totp_secret: Option<String>, clear_totp: Option<bool>) -> TotpUpdate {
+    if clear_totp.unwrap_or(false) {
+        return TotpUpdate::Clear;
+    }
+    match totp_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => TotpUpdate::Set(raw.to_string()),
+        None => TotpUpdate::Keep,
+    }
+}
 
+fn write_secret_to_clipboard_with_auto_clear(
+    app: &AppHandle,
+    state: &State<'_, Arc<Mutex<DesktopState>>>,
+    secret: Zeroizing<String>,
+    clear_secs: u32,
+) -> Result<(), String> {
     app.clipboard()
-        .write_text((*pwd).clone())
+        .write_text((*secret).clone())
         .map_err(|e| format!("写入剪贴板失败: {e}"))?;
 
     if clear_secs > 0 {
         let app_clone = app.clone();
         let state_arc = state.inner().clone();
-        let expected = pwd.clone();
+        let expected = secret;
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(u64::from(clear_secs)));
             if let Ok(current_clip) = app_clone.clipboard().read_text() {
@@ -487,6 +488,67 @@ fn copy_item_password(
         });
     }
 
+    Ok(())
+}
+
+#[tauri::command]
+fn get_item_totp(
+    state: State<'_, Arc<Mutex<DesktopState>>>,
+    id: String,
+) -> Result<TotpCode, String> {
+    let mut guard = state.lock().map_err(|_| "状态锁异常".to_string())?;
+    guard.touch();
+    let sess = guard
+        .session
+        .as_ref()
+        .ok_or_else(|| "尚未加载保险库".to_string())?;
+    sess.generate_item_totp(&id).map_err(map_err)
+}
+
+#[tauri::command]
+fn copy_item_totp(
+    app: AppHandle,
+    state: State<'_, Arc<Mutex<DesktopState>>>,
+    id: String,
+) -> Result<u32, String> {
+    let (code_secret, clear_secs) = {
+        let mut guard = state.lock().map_err(|_| "状态锁异常".to_string())?;
+        guard.touch();
+        let secs = guard.config.clipboard_clear_seconds;
+        let sess = guard
+            .session
+            .as_ref()
+            .ok_or_else(|| "尚未加载保险库".to_string())?;
+        let totp = sess.generate_item_totp(&id).map_err(map_err)?;
+        let secret = Zeroizing::new(totp.code);
+        guard.last_copied_secret = Some(secret.clone());
+        (secret, secs)
+    };
+
+    write_secret_to_clipboard_with_auto_clear(&app, &state, code_secret, clear_secs)?;
+    Ok(clear_secs)
+}
+
+#[tauri::command]
+fn copy_item_password(
+    app: AppHandle,
+    state: State<'_, Arc<Mutex<DesktopState>>>,
+    id: String,
+) -> Result<u32, String> {
+    let (pwd, clear_secs) = {
+        let mut guard = state.lock().map_err(|_| "状态锁异常".to_string())?;
+        guard.touch();
+        let secs = guard.config.clipboard_clear_seconds;
+        let sess = guard
+            .session
+            .as_ref()
+            .ok_or_else(|| "尚未加载保险库".to_string())?;
+        let resolved = sess.resolve_item_password(&id).map_err(map_err)?;
+        guard.last_copied_secret = Some(resolved.clone());
+        (resolved, secs)
+    };
+
+    write_secret_to_clipboard_with_auto_clear(&app, &state, pwd, clear_secs)?;
     Ok(clear_secs)
 }
 
@@ -517,6 +579,8 @@ fn save_derived_item(
     state: State<'_, Arc<Mutex<DesktopState>>>,
     id: Option<String>,
     meta: ItemMeta,
+    totp_secret: Option<String>,
+    clear_totp: Option<bool>,
 ) -> Result<VaultItemSummary, String> {
     let mut guard = state.lock().map_err(|_| "状态锁异常".to_string())?;
     guard.touch();
@@ -524,12 +588,10 @@ fn save_derived_item(
         .session
         .as_ref()
         .ok_or_else(|| "尚未加载保险库".to_string())?;
-    match id.filter(|s| !s.trim().is_empty()) {
-        Some(existing_id) => sess
-            .update_item_meta(&existing_id, meta, "desktop")
-            .map_err(map_err),
-        None => sess.create_derived_item(meta, "desktop").map_err(map_err),
-    }
+    let clean_id = id.filter(|s| !s.trim().is_empty());
+    let totp_update = resolve_totp_update(totp_secret, clear_totp);
+    sess.save_derived_item_with_totp(clean_id.as_deref(), meta, totp_update, "desktop")
+        .map_err(map_err)
 }
 
 #[tauri::command]
@@ -538,6 +600,8 @@ fn save_custom_item(
     id: Option<String>,
     meta: ItemMeta,
     custom_password: Option<String>,
+    totp_secret: Option<String>,
+    clear_totp: Option<bool>,
 ) -> Result<VaultItemSummary, String> {
     let mut guard = state.lock().map_err(|_| "状态锁异常".to_string())?;
     guard.touch();
@@ -547,17 +611,18 @@ fn save_custom_item(
         .ok_or_else(|| "尚未加载保险库".to_string())?;
 
     let clean_id = id.filter(|s| !s.trim().is_empty());
-    match (clean_id.as_deref(), custom_password.filter(|p| !p.is_empty())) {
-        (existing, Some(pwd)) => {
-            let zero_pwd = Zeroizing::new(pwd);
-            sess.upsert_custom_item(existing, meta, &zero_pwd, "desktop")
-                .map_err(map_err)
-        }
-        (Some(existing_id), None) => sess
-            .update_item_meta(existing_id, meta, "desktop")
-            .map_err(map_err),
-        (None, None) => Err("新建自定义固定密码记录时，密码不能为空".to_string()),
-    }
+    let zero_pwd = custom_password
+        .filter(|p| !p.is_empty())
+        .map(Zeroizing::new);
+    let totp_update = resolve_totp_update(totp_secret, clear_totp);
+    sess.save_custom_item_with_totp(
+        clean_id.as_deref(),
+        meta,
+        zero_pwd.as_deref().map(String::as_str),
+        totp_update,
+        "desktop",
+    )
+    .map_err(map_err)
 }
 
 #[tauri::command]
@@ -892,6 +957,8 @@ fn main() {
             add_alias_to_item,
             reveal_item_password,
             preview_derived_password,
+            get_item_totp,
+            copy_item_totp,
             copy_item_password,
             copy_plain_text,
             clear_clipboard_now,
