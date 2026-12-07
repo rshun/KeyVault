@@ -24,6 +24,10 @@ const tabFill = document.getElementById('tab-fill');
 const tabCreate = document.getElementById('tab-create');
 const paneFill = document.getElementById('pane-fill');
 const paneCreate = document.getElementById('pane-create');
+const elNewTotpSecret = document.getElementById('new-totp-secret');
+const elTotpQrHint = document.getElementById('totp-qr-hint');
+const btnScanPageQr = document.getElementById('btn-scan-page-qr');
+const btnPasteTotpQr = document.getElementById('btn-paste-totp-qr');
 
 function sendBg(action, payload = {}) {
   return new Promise((resolve) => {
@@ -510,6 +514,7 @@ function switchTab(mode) {
   paneCreate.classList.toggle('hidden', isFill);
 
   if (!isFill && activeTab) {
+    setTotpQrHint('', false);
     try {
       const u = new URL(activeTab.url || '');
       document.getElementById('new-web-name').value =
@@ -569,6 +574,134 @@ async function handleUnlockSubmit() {
 
 tabFill.addEventListener('click', () => switchTab('fill'));
 tabCreate.addEventListener('click', () => switchTab('create'));
+
+function setTotpQrHint(text, isOk = true) {
+  if (!elTotpQrHint) return;
+  if (!text) {
+    elTotpQrHint.textContent = '';
+    elTotpQrHint.className = 'kv-qr-hint hidden';
+    return;
+  }
+  elTotpQrHint.textContent = text;
+  elTotpQrHint.className = `kv-qr-hint ${isOk ? 'ok' : 'err'}`;
+}
+
+function readBlobAsDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('读取图片数据失败'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function decodeTotpQrDataUrl(dataUrl) {
+  hideAlert();
+  setTotpQrHint('正在本机离线识别二维码...', true);
+  const resp = await sendBg('decode_totp_qr', { imageBase64: dataUrl });
+  if (!resp.ok) {
+    setTotpQrHint(resp.error, false);
+    return;
+  }
+  const { totpInput, issuer, account, digits, period } = resp.data;
+  if (elNewTotpSecret) {
+    elNewTotpSecret.value = totpInput;
+  }
+  const loginEl = document.getElementById('new-login-name');
+  if (loginEl && !loginEl.value.trim() && account) {
+    loginEl.value = account;
+  }
+  const webNameEl = document.getElementById('new-web-name');
+  if (webNameEl && !webNameEl.value.trim() && issuer) {
+    webNameEl.value = issuer;
+  }
+  const label = [issuer, account].filter(Boolean).join(' : ');
+  const suffix = `${digits}位/${period}s`;
+  setTotpQrHint(
+    `✓ 已离线识别二维码（${label ? `${label} · ${suffix}` : suffix}）`,
+    true
+  );
+}
+
+if (elNewTotpSecret) {
+  elNewTotpSecret.addEventListener('input', () => setTotpQrHint(''));
+}
+
+if (btnScanPageQr) {
+  btnScanPageQr.addEventListener('click', async () => {
+    userInteracted = true;
+    cancelAutoClose();
+    if (!canScriptActiveTab()) {
+      setTotpQrHint('当前特殊页面不支持截图扫描，请使用截图后粘贴', false);
+      return;
+    }
+    try {
+      const capturedUrl = await chrome.tabs.captureVisibleTab(
+        activeTab?.windowId ?? undefined,
+        { format: 'png' }
+      );
+      if (!capturedUrl) {
+        setTotpQrHint('未获取到当前网页画面，请截图后按 Ctrl+V 粘贴', false);
+        return;
+      }
+      await decodeTotpQrDataUrl(capturedUrl);
+    } catch (_) {
+      setTotpQrHint('无法读取当前网页画面，请用截图工具框选二维码后按 Ctrl+V', false);
+    }
+  });
+}
+
+if (btnPasteTotpQr) {
+  btnPasteTotpQr.addEventListener('click', async () => {
+    userInteracted = true;
+    cancelAutoClose();
+    if (!navigator.clipboard?.read) {
+      setTotpQrHint('请直接在面板内按 Ctrl+V 粘贴二维码截图', false);
+      return;
+    }
+    try {
+      const clipItems = await navigator.clipboard.read();
+      for (const item of clipItems) {
+        const imgType = item.types.find((t) => t.startsWith('image/'));
+        if (imgType) {
+          const blob = await item.getType(imgType);
+          const dataUrl = await readBlobAsDataUrl(blob);
+          await decodeTotpQrDataUrl(dataUrl);
+          return;
+        }
+      }
+      setTotpQrHint('剪贴板中未检测到图片，请先截图二维码再粘贴', false);
+    } catch (_) {
+      setTotpQrHint('请直接在面板内按 Ctrl+V 粘贴二维码截图', false);
+    }
+  });
+}
+
+window.addEventListener('paste', async (e) => {
+  if (paneCreate.classList.contains('hidden')) {
+    return;
+  }
+  const itemsList = e.clipboardData?.items;
+  if (!itemsList) return;
+  for (let i = 0; i < itemsList.length; i++) {
+    const item = itemsList[i];
+    if (item.type.startsWith('image/')) {
+      const file = item.getAsFile();
+      if (file) {
+        e.preventDefault();
+        userInteracted = true;
+        cancelAutoClose();
+        try {
+          const dataUrl = await readBlobAsDataUrl(file);
+          await decodeTotpQrDataUrl(dataUrl);
+        } catch (err) {
+          setTotpQrHint(String(err), false);
+        }
+        return;
+      }
+    }
+  }
+});
 
 elUnlockBtn.addEventListener('click', handleUnlockSubmit);
 elMasterInput.addEventListener('keydown', (e) => {
@@ -640,6 +773,7 @@ document.getElementById('create-form').addEventListener('submit', async (e) => {
   if (totpInputEl) {
     totpInputEl.value = '';
   }
+  setTotpQrHint('');
   if (typeof resp.data.unlocked === 'boolean') {
     updateLockUi(resp.data.unlocked);
   }

@@ -6,6 +6,7 @@ import {
   kvApi,
   type AppLocalConfig,
   type BootstrapPayload,
+  type DecodedTotpQr,
   type HistoryEntry,
   type ItemMeta,
   type KnownVaultEntry,
@@ -51,6 +52,9 @@ let totpTimer: ReturnType<typeof setInterval> | null = null;
 let totpFetchSeq = 0;
 const quickAliasInput = ref('');
 const showEditModal = ref(false);
+const totpQrBusy = ref(false);
+const totpQrDragOver = ref(false);
+const totpQrStatus = ref<{ ok: boolean; text: string } | null>(null);
 const showSettingsModal = ref(false);
 const showVaultSwitcherModal = ref(false);
 
@@ -594,7 +598,150 @@ async function handleRollback(entry: HistoryEntry) {
 }
 
 // --- 新建 / 编辑弹窗 ---
+function resetTotpQrUiState() {
+  totpQrBusy.value = false;
+  totpQrDragOver.value = false;
+  totpQrStatus.value = null;
+}
+
+function readBlobAsDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('读取图片数据失败'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function applyDecodedTotpQr(decoded: DecodedTotpQr) {
+  editForm.clearTotp = false;
+  editForm.totpInput = decoded.totpInput;
+  if (!editForm.id) {
+    if (!editForm.meta.webName.trim() && decoded.issuer) {
+      editForm.meta.webName = decoded.issuer;
+    }
+    if (!editForm.meta.loginName.trim() && decoded.account) {
+      editForm.meta.loginName = decoded.account;
+    }
+  }
+  const labelParts = [decoded.issuer, decoded.account].filter(Boolean);
+  const metaSuffix = `${decoded.digits}位/${decoded.period}s`;
+  const detail =
+    labelParts.length > 0 ? `${labelParts.join(' : ')} · ${metaSuffix}` : metaSuffix;
+  totpQrStatus.value = {
+    ok: true,
+    text: `✓ 已离线识别二维码（${detail}），保存记录后生效`,
+  };
+  notify('✓ 二维码离线识别成功，2FA 密钥已自动填入');
+}
+
+async function decodeTotpQrBlob(blob: Blob) {
+  totpQrBusy.value = true;
+  totpQrStatus.value = null;
+  try {
+    const dataUrl = await readBlobAsDataUrl(blob);
+    const decoded = await kvApi.decodeTotpQrFromBase64(dataUrl);
+    applyDecodedTotpQr(decoded);
+  } catch (err) {
+    const msg = String(err);
+    totpQrStatus.value = { ok: false, text: msg };
+    notify(msg, 4000);
+  } finally {
+    totpQrBusy.value = false;
+  }
+}
+
+async function pickTotpQrFile() {
+  const file = await openDialog({
+    title: '选择 2FA / TOTP 二维码图片（全程本机离线识别）',
+    multiple: false,
+    filters: [{ name: '二维码图片', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp'] }],
+  });
+  if (typeof file !== 'string') {
+    return;
+  }
+  totpQrBusy.value = true;
+  totpQrStatus.value = null;
+  try {
+    const decoded = await kvApi.decodeTotpQrFromPath(file);
+    applyDecodedTotpQr(decoded);
+  } catch (err) {
+    const msg = String(err);
+    totpQrStatus.value = { ok: false, text: msg };
+    notify(msg, 4000);
+  } finally {
+    totpQrBusy.value = false;
+  }
+}
+
+async function pasteTotpQrFromClipboard() {
+  if (!navigator.clipboard?.read) {
+    const msg = '当前环境不支持按钮直接读图，请直接在弹窗内按 Ctrl+V 粘贴截图';
+    totpQrStatus.value = { ok: false, text: msg };
+    notify(msg, 3500);
+    return;
+  }
+  try {
+    const clipItems = await navigator.clipboard.read();
+    for (const item of clipItems) {
+      const imgType = item.types.find((t) => t.startsWith('image/'));
+      if (imgType) {
+        const blob = await item.getType(imgType);
+        await decodeTotpQrBlob(blob);
+        return;
+      }
+    }
+    const msg = '剪贴板中未检测到二维码截图（可先用 Win+Shift+S 截图后再粘贴）';
+    totpQrStatus.value = { ok: false, text: msg };
+    notify(msg, 3500);
+  } catch (_) {
+    const msg = '请直接在当前弹窗内按 Ctrl+V 粘贴二维码截图';
+    totpQrStatus.value = { ok: false, text: msg };
+    notify(msg, 3500);
+  }
+}
+
+function handleTotpQrDrop(e: DragEvent) {
+  totpQrDragOver.value = false;
+  const files = e.dataTransfer?.files;
+  if (!files || files.length === 0) {
+    return;
+  }
+  const imgFile = Array.from(files).find(
+    (f) => f.type.startsWith('image/') || /\.(png|jpe?g|webp|bmp)$/i.test(f.name)
+  );
+  if (!imgFile) {
+    const msg = '请拖入 PNG / JPG / WebP / BMP 格式的二维码图片';
+    totpQrStatus.value = { ok: false, text: msg };
+    notify(msg, 3500);
+    return;
+  }
+  void decodeTotpQrBlob(imgFile);
+}
+
+function handleWindowPasteForQr(e: ClipboardEvent) {
+  if (!showEditModal.value || totpQrBusy.value) {
+    return;
+  }
+  const itemsList = e.clipboardData?.items;
+  if (!itemsList) {
+    return;
+  }
+  for (let i = 0; i < itemsList.length; i += 1) {
+    const item = itemsList[i];
+    if (item.type.startsWith('image/')) {
+      const file = item.getAsFile();
+      if (file) {
+        e.preventDefault();
+        void decodeTotpQrBlob(file);
+        return;
+      }
+    }
+  }
+}
+
 function openCreateItemModal() {
+  resetTotpQrUiState();
   editForm.id = null;
   editForm.mode = 'derived';
   editForm.customPassword = '';
@@ -623,6 +770,7 @@ function openCreateItemModal() {
 }
 
 function openEditItemModal(item: VaultItemSummary) {
+  resetTotpQrUiState();
   const parts = parseRuleToParts(item.meta.passwordLength);
   editForm.id = item.id;
   editForm.mode = item.mode;
@@ -680,6 +828,7 @@ async function submitSaveItem() {
     editForm.customPassword = '';
     editForm.totpInput = '';
     editForm.clearTotp = false;
+    resetTotpQrUiState();
     showEditModal.value = false;
     await refreshVaultData();
     selectedId.value = saved.id;
@@ -831,6 +980,7 @@ async function submitResetMaster() {
 }
 
 onMounted(async () => {
+  window.addEventListener('paste', handleWindowPasteForQr);
   try {
     const boot = await kvApi.bootstrap();
     applyBootstrap(boot);
@@ -860,6 +1010,7 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  window.removeEventListener('paste', handleWindowPasteForQr);
   stopTotpRefresh();
   for (const fn of unlistenFns) fn();
 });
@@ -2001,41 +2152,95 @@ onUnmounted(() => {
           </div>
         </template>
 
-        <div>
-          <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px">
+        <div
+          style="
+            padding: 8px 10px;
+            border-radius: 10px;
+            border: 1px dashed var(--border);
+            transition: border-color 0.15s, background 0.15s;
+          "
+          :style="
+            totpQrDragOver
+              ? { borderColor: 'var(--primary)', background: 'rgba(37, 99, 235, 0.06)' }
+              : {}
+          "
+          @dragover.prevent="totpQrDragOver = true"
+          @dragleave.prevent="totpQrDragOver = false"
+          @drop.prevent="handleTotpQrDrop"
+        >
+          <div
+            style="
+              display: flex;
+              align-items: center;
+              justify-content: space-between;
+              gap: 8px;
+              flex-wrap: wrap;
+            "
+          >
             <label style="font-size: 12px; color: var(--muted)">
-              两步验证 2FA / TOTP 密钥（可选，支持 Base32 密钥或 otpauth:// 链接；{{
-                editForm.hasTotp ? '已配置，留空保持不变' : '留空表示不启用'
+              两步验证 2FA / TOTP（可选，{{
+                editForm.hasTotp ? '已配置，留空保持不变' : '支持二维码图片、Ctrl+V 粘贴截图或密钥'
               }}）
             </label>
-            <button
-              v-if="editForm.hasTotp"
-              type="button"
-              class="kv-btn"
-              :class="{ 'kv-btn-danger': !editForm.clearTotp }"
-              style="padding: 3px 8px; font-size: 11px; flex-shrink: 0"
-              @click="
-                editForm.clearTotp = !editForm.clearTotp;
-                if (editForm.clearTotp) editForm.totpInput = '';
-              "
-            >
-              {{ editForm.clearTotp ? '撤销清除' : '清除 2FA' }}
-            </button>
+            <div style="display: flex; align-items: center; gap: 6px; flex-shrink: 0">
+              <button
+                type="button"
+                class="kv-btn"
+                style="padding: 3px 8px; font-size: 11px"
+                :disabled="totpQrBusy"
+                title="选择本地二维码图片（PNG / JPG / WebP / BMP），全程本机离线识别"
+                @click="pickTotpQrFile"
+              >
+                {{ totpQrBusy ? '识别中...' : '📷 识别二维码图片' }}
+              </button>
+              <button
+                type="button"
+                class="kv-btn"
+                style="padding: 3px 8px; font-size: 11px"
+                :disabled="totpQrBusy"
+                title="读取剪贴板中的二维码截图（也可直接在弹窗内按 Ctrl+V）"
+                @click="pasteTotpQrFromClipboard"
+              >
+                📋 粘贴截图
+              </button>
+              <button
+                v-if="editForm.hasTotp"
+                type="button"
+                class="kv-btn"
+                :class="{ 'kv-btn-danger': !editForm.clearTotp }"
+                style="padding: 3px 8px; font-size: 11px"
+                @click="
+                  editForm.clearTotp = !editForm.clearTotp;
+                  totpQrStatus = null;
+                  if (editForm.clearTotp) editForm.totpInput = '';
+                "
+              >
+                {{ editForm.clearTotp ? '撤销清除' : '清除 2FA' }}
+              </button>
+            </div>
           </div>
           <input
             v-model="editForm.totpInput"
             type="password"
             class="kv-input kv-mono"
-            style="margin-top: 4px"
+            style="margin-top: 6px"
             :disabled="editForm.clearTotp"
             :placeholder="
               editForm.clearTotp
                 ? '保存时将清除当前记录的 2FA 密钥'
                 : editForm.hasTotp
-                  ? '已绑定 2FA（输入新 Base32 / otpauth:// 可覆盖，留空保持不变）'
-                  : '粘贴 Base32 密钥或 otpauth://totp/... 链接'
+                  ? '已绑定 2FA（可点上方识图、按 Ctrl+V 粘贴截图或输入新密钥覆盖，留空不变）'
+                  : '点上方「📷 识别二维码图片」、拖入图片、按 Ctrl+V 粘贴截图，或输入 Base32 密钥'
             "
+            @input="totpQrStatus = null"
           />
+          <div
+            v-if="totpQrStatus"
+            style="font-size: 11px; margin-top: 5px"
+            :style="{ color: totpQrStatus.ok ? '#16a34a' : '#dc2626' }"
+          >
+            {{ totpQrStatus.text }}
+          </div>
         </div>
 
         <div>

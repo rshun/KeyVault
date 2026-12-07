@@ -47,6 +47,15 @@ export interface TotpCode {
   digits: number;
 }
 
+export interface DecodedTotpQr {
+  totpInput: string;
+  issuer: string | null;
+  account: string | null;
+  digits: number;
+  period: number;
+  algorithm: 'SHA1' | 'SHA256' | 'SHA512';
+}
+
 export interface KnownVaultEntry {
   vaultId: string;
   name: string;
@@ -133,6 +142,10 @@ export const kvApi = {
     invoke<VaultItemSummary>('add_alias_to_item', { id, aliasAddr }),
   revealItemPassword: (id: string) => invoke<string>('reveal_item_password', { id }),
   getItemTotp: (id: string) => invoke<TotpCode>('get_item_totp', { id }),
+  decodeTotpQrFromPath: (filePath: string) =>
+    invoke<DecodedTotpQr>('decode_totp_qr_from_path', { filePath }),
+  decodeTotpQrFromBase64: (imageBase64: string) =>
+    invoke<DecodedTotpQr>('decode_totp_qr_from_base64', { imageBase64 }),
   copyItemTotp: (id: string) => invoke<number>('copy_item_totp', { id }),
   copyItemPassword: (id: string) => invoke<number>('copy_item_password', { id }),
   copyPlainText: (text: string) => invoke<void>('copy_plain_text', { text }),

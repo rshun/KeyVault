@@ -1,6 +1,6 @@
 use keyvault_core::{
-    register_chrome_and_edge_host, AppLocalConfig, ItemMeta, KeyVaultError, OsKeyringStore, Result,
-    SecretStore, TotpCode, TotpUpdate, VaultSession,
+    decode_totp_qr_base64, register_chrome_and_edge_host, AppLocalConfig, ItemMeta, KeyVaultError,
+    OsKeyringStore, Result, SecretStore, TotpCode, TotpUpdate, VaultSession,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -403,6 +403,29 @@ fn handle_action(state: &mut HostState, action: &str, payload: &Value) -> Result
                 "autoLockMinutes": auto_lock
             }))
         }
+        "decode_totp_qr" => {
+            let raw_b64 = Zeroizing::new(
+                payload
+                    .get("imageBase64")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            );
+            if raw_b64.trim().is_empty() {
+                return Err(KeyVaultError::InvalidInput(
+                    "未收到二维码图片数据".to_string(),
+                ));
+            }
+            let decoded = decode_totp_qr_base64(&raw_b64)?;
+            Ok(json!({
+                "totpInput": decoded.totp_input,
+                "issuer": decoded.issuer,
+                "account": decoded.account,
+                "digits": decoded.digits,
+                "period": decoded.period,
+                "algorithm": decoded.algorithm,
+            }))
+        }
         _ => Err(KeyVaultError::InvalidInput(format!("未知指令: {action}"))),
     }
 }
@@ -655,5 +678,19 @@ mod tests {
         .unwrap();
         assert_eq!(unlocked_totp["totpCode"].as_str().unwrap().len(), 6);
         assert_eq!(unlocked_totp["unlocked"], true);
+
+        // 6. 端到端验证 decode_totp_qr 异常图片输入拦截
+        assert!(matches!(
+            handle_action(&mut state, "decode_totp_qr", &json!({ "imageBase64": "" })),
+            Err(KeyVaultError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            handle_action(
+                &mut state,
+                "decode_totp_qr",
+                &json!({ "imageBase64": "data:image/png;base64,aGVsbG8=" })
+            ),
+            Err(KeyVaultError::InvalidInput(_))
+        ));
     }
 }

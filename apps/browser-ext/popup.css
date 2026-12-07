@@ -329,3 +329,45 @@ input:focus {
   grid-template-columns: 1fr 1fr;
   gap: 8px;
 }
+
+.kv-field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.kv-field-tools {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.kv-mini-btn {
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--text);
+  border-radius: 5px;
+  padding: 2px 6px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.kv-mini-btn:hover {
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.kv-qr-hint {
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.kv-qr-hint.ok {
+  color: var(--success-fg);
+}
+
+.kv-qr-hint.err {
+  color: var(--error-fg);
+}

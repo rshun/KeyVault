@@ -5,6 +5,7 @@ pub mod keyring_store;
 pub mod migration;
 pub mod models;
 pub mod nm_registry;
+pub mod qr;
 pub mod totp;
 pub mod vault;
 
@@ -20,6 +21,9 @@ pub use models::{
 };
 pub use nm_registry::{
     build_native_host_manifest, register_chrome_and_edge_host, NATIVE_HOST_NAME,
+};
+pub use qr::{
+    decode_totp_qr_base64, decode_totp_qr_bytes, decode_totp_qr_file, DecodedTotpQr,
 };
 pub use totp::{
     generate_totp_at, generate_totp_now, parse_totp_input, TotpAlgorithm, TotpCode, TotpConfig,
