@@ -488,9 +488,10 @@ mod tests {
 
     #[test]
     fn base32_normalization_and_edge_cases() {
-        // RFC 4648 测试向量 "foobar" -> "MZXW6YTBOI======"
+        // RFC 4648 测试向量 "foobar" -> "MZXW6YTBOI======"、"foo" -> "MZXW6==="
         let decoded = decode_base32(" mzxw-6ytb oi ").unwrap();
         assert_eq!(&*decoded, b"foobar");
+        assert_eq!(&*decode_base32("MZXW6===").unwrap(), b"foo");
 
         let cfg = parse_totp_input("jbsw y3dp-ehpk 3pxp").unwrap();
         assert_eq!(cfg.secret, "JBSWY3DPEHPK3PXP");
@@ -504,7 +505,8 @@ mod tests {
         assert!(parse_totp_input("JBSWY3DP=HPK3PXP").is_err());
         assert!(parse_totp_input("JBSWY3DP1890").is_err());
         assert!(parse_totp_input("A").is_err());
-        assert!(parse_totp_input("MZXW6===").is_err());
+        assert!(parse_totp_input("MZXW6==").is_err());
+        assert!(parse_totp_input("MZXW6====").is_err());
     }
 
     #[test]
