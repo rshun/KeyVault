@@ -76,10 +76,17 @@
           <input id="new-allow-spec" type="text" placeholder="留空使用默认符号" />
         </label>
       </div>
-      <label class="kv-field">
-        <span>两步验证 2FA / TOTP 密钥 (可选)</span>
-        <input id="new-totp-secret" type="password" placeholder="Base32 密钥或 otpauth:// 链接" autocomplete="off" />
-      </label>
+      <div class="kv-field">
+        <div class="kv-field-head">
+          <span>两步验证 2FA (可选，可 Ctrl+V 粘贴截图)</span>
+          <div class="kv-field-tools">
+            <button id="btn-scan-page-qr" type="button" class="kv-mini-btn" title="一键离线识别当前网页可见区域中的 2FA 二维码">📷 扫当前页</button>
+            <button id="btn-paste-totp-qr" type="button" class="kv-mini-btn" title="读取剪贴板中的二维码截图（也可直接按 Ctrl+V）">📋 粘贴截图</button>
+          </div>
+        </div>
+        <input id="new-totp-secret" type="password" placeholder="扫当前页 / 粘贴截图，或输入 Base32 密钥" autocomplete="off" />
+        <div id="totp-qr-hint" class="kv-qr-hint hidden"></div>
+      </div>
       <label class="kv-field">
         <span>备注 (可选)</span>
         <input id="new-memo" type="text" placeholder="备注信息" />

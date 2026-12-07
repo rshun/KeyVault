@@ -1,10 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use keyvault_core::{
-    derive_site_password, extract_hostname_or_raw, list_legacy_users, migrate_legacy_vault_db,
-    parse_key_len, register_chrome_and_edge_host, AppLocalConfig, DeriveParams, HistoryEntry,
-    ItemMeta, KeyVaultError, KnownVaultEntry, LegacyUserEntry, MigrationReport, OsKeyringStore,
-    SecretStore, TotpCode, TotpUpdate, VaultItemSummary, VaultSession,
+    decode_totp_qr_base64, decode_totp_qr_file, derive_site_password, extract_hostname_or_raw,
+    list_legacy_users, migrate_legacy_vault_db, parse_key_len, register_chrome_and_edge_host,
+    AppLocalConfig, DecodedTotpQr, DeriveParams, HistoryEntry, ItemMeta, KeyVaultError,
+    KnownVaultEntry, LegacyUserEntry, MigrationReport, OsKeyringStore, SecretStore, TotpCode,
+    TotpUpdate, VaultItemSummary, VaultSession,
 };
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -506,6 +507,29 @@ fn get_item_totp(
 }
 
 #[tauri::command]
+fn decode_totp_qr_from_path(
+    state: State<'_, Arc<Mutex<DesktopState>>>,
+    file_path: String,
+) -> Result<DecodedTotpQr, String> {
+    if let Ok(mut guard) = state.lock() {
+        guard.touch();
+    }
+    decode_totp_qr_file(Path::new(&file_path)).map_err(map_err)
+}
+
+#[tauri::command]
+fn decode_totp_qr_from_base64(
+    state: State<'_, Arc<Mutex<DesktopState>>>,
+    image_base64: String,
+) -> Result<DecodedTotpQr, String> {
+    if let Ok(mut guard) = state.lock() {
+        guard.touch();
+    }
+    let clean_b64 = Zeroizing::new(image_base64);
+    decode_totp_qr_base64(&clean_b64).map_err(map_err)
+}
+
+#[tauri::command]
 fn copy_item_totp(
     app: AppHandle,
     state: State<'_, Arc<Mutex<DesktopState>>>,
@@ -958,6 +982,8 @@ fn main() {
             reveal_item_password,
             preview_derived_password,
             get_item_totp,
+            decode_totp_qr_from_path,
+            decode_totp_qr_from_base64,
             copy_item_totp,
             copy_item_password,
             copy_plain_text,
