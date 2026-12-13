@@ -84,23 +84,15 @@ jobs:
       - name: Run workspace unit & integration tests
         run: cargo test --workspace
 
-      - name: Build Tauri desktop app (DMG & App)
+      - name: Build Tauri desktop app (App)
         working-directory: apps/desktop
-        run: npx tauri build --bundles dmg,app
+        run: npx tauri build --bundles app
 
       - name: Build standalone MCP server & Native Messaging host
         run: cargo build --release -p keyvault-mcp -p keyvault-nm-host
 
-      - name: Assemble macOS release bundle
-        run: |
-          mkdir -p release-stage/KeyVault-macos-arm64 release-artifacts
-          cp -R target/release/bundle/macos/*.app release-stage/KeyVault-macos-arm64/
-          cp target/release/keyvault-mcp release-stage/KeyVault-macos-arm64/
-          cp target/release/keyvault-nm-host release-stage/KeyVault-macos-arm64/
-          cp -R apps/browser-ext release-stage/KeyVault-macos-arm64/browser-ext
-          cp README.md release-stage/KeyVault-macos-arm64/
-          tar -czf release-artifacts/KeyVault-v2-macos-arm64-suite.tar.gz -C release-stage KeyVault-macos-arm64
-          find target/release/bundle/dmg -name "*.dmg" -exec cp {} release-artifacts/ \;
+      - name: Package macOS installers (PKG, DMG & suite archive)
+        run: bash scripts/macos/package-macos.sh
 
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4

@@ -1,0 +1,2 @@
+*.sh text eol=lf
+scripts/macos/pkg-scripts/* text eol=lf
