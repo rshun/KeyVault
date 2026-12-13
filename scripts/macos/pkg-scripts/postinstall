@@ -1,0 +1,25 @@
+#!/bin/sh
+set -eu
+
+APP_MACOS_DIR="/Applications/KeyVault.app/Contents/MacOS"
+BIN_DIR="/usr/local/bin"
+
+for bin_name in keyvault-desktop keyvault-nm-host keyvault-mcp; do
+  if [ -f "${APP_MACOS_DIR}/${bin_name}" ]; then
+    chmod 755 "${APP_MACOS_DIR}/${bin_name}"
+  fi
+done
+
+mkdir -p "${BIN_DIR}"
+
+for cli_name in keyvault-mcp keyvault-nm-host; do
+  target_bin="${APP_MACOS_DIR}/${cli_name}"
+  link_path="${BIN_DIR}/${cli_name}"
+  if [ -f "${target_bin}" ]; then
+    if [ -L "${link_path}" ] || [ ! -e "${link_path}" ]; then
+      ln -sf "${target_bin}" "${link_path}"
+    fi
+  fi
+done
+
+exit 0

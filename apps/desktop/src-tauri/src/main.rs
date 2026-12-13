@@ -821,22 +821,42 @@ fn open_external_url(app: AppHandle, web_addr: String) -> Result<(), String> {
         .map_err(|e| format!("打开浏览器失败: {e}"))
 }
 
-fn locate_nm_host_binary() -> Option<PathBuf> {
+fn nm_host_candidate_paths(current_exe: &Path) -> Vec<PathBuf> {
     let bin_name = if cfg!(target_os = "windows") {
         "keyvault-nm-host.exe"
     } else {
         "keyvault-nm-host"
     };
 
-    if let Ok(cur) = std::env::current_exe() {
-        if let Some(dir) = cur.parent() {
-            let sibling = dir.join(bin_name);
-            if sibling.exists() {
-                return Some(sibling);
+    let mut candidates = Vec::new();
+    if let Some(dir) = current_exe.parent() {
+        candidates.push(dir.join(bin_name));
+
+        #[cfg(target_os = "macos")]
+        {
+            // 兼容用户将 KeyVault.app 与 keyvault-nm-host 并排放在同一解压目录的场景
+            if dir.file_name().and_then(|n| n.to_str()) == Some("MacOS") {
+                if let Some(contents_dir) = dir.parent() {
+                    if contents_dir.file_name().and_then(|n| n.to_str()) == Some("Contents") {
+                        if let Some(app_bundle_dir) = contents_dir.parent() {
+                            if let Some(outer_dir) = app_bundle_dir.parent() {
+                                candidates.push(outer_dir.join(bin_name));
+                            }
+                        }
+                    }
+                }
             }
+            candidates.push(PathBuf::from("/usr/local/bin").join(bin_name));
         }
     }
-    None
+    candidates
+}
+
+fn locate_nm_host_binary() -> Option<PathBuf> {
+    let cur = std::env::current_exe().ok()?;
+    nm_host_candidate_paths(&cur)
+        .into_iter()
+        .find(|candidate| candidate.exists())
 }
 
 fn show_main_window(app: &AppHandle) {
@@ -1003,4 +1023,39 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running KeyVault 2.0 Tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::nm_host_candidate_paths;
+    use std::path::PathBuf;
+
+    #[test]
+    fn nm_host_candidate_paths_prioritizes_sibling_in_app_bundle() {
+        let exe = PathBuf::from("/Applications/KeyVault.app/Contents/MacOS/keyvault-desktop");
+        let candidates = nm_host_candidate_paths(&exe);
+        assert!(!candidates.is_empty());
+
+        let expected_name = if cfg!(target_os = "windows") {
+            "keyvault-nm-host.exe"
+        } else {
+            "keyvault-nm-host"
+        };
+        assert_eq!(
+            candidates[0],
+            PathBuf::from("/Applications/KeyVault.app/Contents/MacOS").join(expected_name)
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                candidates.get(1),
+                Some(&PathBuf::from("/Applications/keyvault-nm-host"))
+            );
+            assert_eq!(
+                candidates.get(2),
+                Some(&PathBuf::from("/usr/local/bin/keyvault-nm-host"))
+            );
+        }
+    }
 }

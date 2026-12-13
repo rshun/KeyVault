@@ -2469,7 +2469,7 @@ dependencies = [
 
 [[package]]
 name = "keyvault-core"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2495,7 +2495,7 @@ dependencies = [
 
 [[package]]
 name = "keyvault-desktop"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "keyvault-core",
  "serde",
@@ -2511,7 +2511,7 @@ dependencies = [
 
 [[package]]
 name = "keyvault-mcp"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "keyvault-core",
  "serde",
@@ -2522,7 +2522,7 @@ dependencies = [
 
 [[package]]
 name = "keyvault-nm-host"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "keyvault-core",
  "serde",
