@@ -69,6 +69,42 @@ export interface AppLocalConfig {
   clipboardClearSeconds: number;
   minimizeToTray: boolean;
   allowedExtensionIds: string[];
+  autoCheckUpdates: boolean;
+  skippedUpdateVersion: string | null;
+}
+
+export interface AppRuntimeInfo {
+  version: string;
+  os: string;
+  arch: string;
+  platformLabel: string;
+  releasesUrl: string;
+  latestReleaseApiUrl: string;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseName: string;
+  releaseNotes: string;
+  releaseUrl: string;
+  publishedAt: string;
+  assetName: string | null;
+  assetDownloadUrl: string | null;
+  assetSize: number | null;
+  checksumAssetUrl: string | null;
+  platformLabel: string;
+}
+
+export interface DownloadedUpdateInfo {
+  filePath: string;
+  fileName: string;
+  bytesWritten: number;
+  sha256: string;
+  checksumVerified: boolean;
+  launched: boolean;
+  message: string;
 }
 
 export interface BootstrapPayload {
@@ -184,7 +220,19 @@ export const kvApi = {
     clipboardClearSeconds: number;
     minimizeToTray: boolean;
     allowedExtensionIds: string[];
+    autoCheckUpdates?: boolean;
   }) => invoke<AppLocalConfig>('update_settings', params),
+  getAppRuntimeInfo: () => invoke<AppRuntimeInfo>('get_app_runtime_info'),
+  parseReleaseUpdate: (rawJson: string) =>
+    invoke<UpdateCheckResult>('parse_release_update', { rawJson }),
+  checkForUpdatesNative: () => invoke<UpdateCheckResult>('check_for_updates_native'),
+  skipUpdateVersion: (version: string | null) =>
+    invoke<AppLocalConfig>('skip_update_version', { version }),
+  downloadAndLaunchUpdate: (params: {
+    downloadUrl: string;
+    assetName: string;
+    checksumUrl?: string | null;
+  }) => invoke<DownloadedUpdateInfo>('download_and_launch_update', params),
   bindBrowserExtensions: () => invoke<string[]>('bind_browser_extensions'),
   openExternalUrl: (webAddr: string) => invoke<void>('open_external_url', { webAddr }),
 };
