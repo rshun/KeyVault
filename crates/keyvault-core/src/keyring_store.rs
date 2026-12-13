@@ -106,6 +106,10 @@ pub struct AppLocalConfig {
     pub minimize_to_tray: bool,
     #[serde(default = "default_extension_ids")]
     pub allowed_extension_ids: Vec<String>,
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub skipped_update_version: Option<String>,
 }
 
 fn default_auto_lock_minutes() -> u32 {
@@ -124,6 +128,10 @@ fn default_extension_ids() -> Vec<String> {
     vec![DEFAULT_DEV_EXTENSION_ID.to_string()]
 }
 
+fn default_auto_check_updates() -> bool {
+    true
+}
+
 impl Default for AppLocalConfig {
     fn default() -> Self {
         Self {
@@ -133,6 +141,8 @@ impl Default for AppLocalConfig {
             clipboard_clear_seconds: default_clipboard_clear_seconds(),
             minimize_to_tray: default_minimize_to_tray(),
             allowed_extension_ids: default_extension_ids(),
+            auto_check_updates: default_auto_check_updates(),
+            skipped_update_version: None,
         }
     }
 }

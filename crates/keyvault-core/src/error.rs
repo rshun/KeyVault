@@ -5,7 +5,7 @@ pub enum KeyVaultError {
     #[error("无效的主密码（主密码校验指纹不匹配）")]
     InvalidMasterPassword,
 
-    #[error("无效的保险库密钥（无法解密保险库元数据）")]
+    #[error("无效的保险库密钥（无法解密保险库元数据；旧版升级库请填原配置文件密码，而非主密码）")]
     InvalidVaultKey,
 
     #[error("保险库尚未解锁，请先输入主密码")]

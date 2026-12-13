@@ -7,6 +7,7 @@ pub mod models;
 pub mod nm_registry;
 pub mod qr;
 pub mod totp;
+pub mod updater;
 pub mod vault;
 
 pub use error::{KeyVaultError, Result};
@@ -27,6 +28,13 @@ pub use qr::{
 };
 pub use totp::{
     generate_totp_at, generate_totp_now, parse_totp_input, TotpAlgorithm, TotpCode, TotpConfig,
+};
+pub use updater::{
+    compute_file_sha256, is_newer_version, normalize_version, parse_github_release_json,
+    parse_macos_scutil_proxy, parse_sha256sums_for_file, platform_display_label,
+    sanitize_installer_filename, select_platform_asset, validate_update_download_url,
+    DownloadedUpdateInfo, ReleaseAssetInfo, UpdateCheckResult, GITHUB_LATEST_RELEASE_API,
+    GITHUB_RELEASES_PAGE_URL,
 };
 pub use vault::VaultSession;
 

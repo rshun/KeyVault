@@ -1,11 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use keyvault_core::{
-    decode_totp_qr_base64, decode_totp_qr_file, derive_site_password, extract_hostname_or_raw,
-    list_legacy_users, migrate_legacy_vault_db, parse_key_len, register_chrome_and_edge_host,
-    AppLocalConfig, DecodedTotpQr, DeriveParams, HistoryEntry, ItemMeta, KeyVaultError,
-    KnownVaultEntry, LegacyUserEntry, MigrationReport, OsKeyringStore, SecretStore, TotpCode,
-    TotpUpdate, VaultItemSummary, VaultSession,
+    compute_file_sha256, decode_totp_qr_base64, decode_totp_qr_file, derive_site_password,
+    extract_hostname_or_raw, list_legacy_users, migrate_legacy_vault_db,
+    parse_github_release_json, parse_key_len, parse_sha256sums_for_file, platform_display_label,
+    register_chrome_and_edge_host, sanitize_installer_filename, validate_update_download_url,
+    AppLocalConfig, DecodedTotpQr, DeriveParams, DownloadedUpdateInfo, HistoryEntry, ItemMeta,
+    KeyVaultError, KnownVaultEntry, LegacyUserEntry, MigrationReport, OsKeyringStore, SecretStore,
+    TotpCode, TotpUpdate, UpdateCheckResult, VaultItemSummary, VaultSession,
+    GITHUB_LATEST_RELEASE_API, GITHUB_RELEASES_PAGE_URL,
 };
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -34,6 +37,17 @@ struct DesktopState {
 
 #[derive(Default)]
 struct QuitFlag(AtomicBool);
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppRuntimeInfo {
+    version: String,
+    os: String,
+    arch: String,
+    platform_label: String,
+    releases_url: String,
+    latest_release_api_url: String,
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -762,6 +776,7 @@ fn update_settings(
     clipboard_clear_seconds: u32,
     minimize_to_tray: bool,
     allowed_extension_ids: Vec<String>,
+    auto_check_updates: Option<bool>,
 ) -> Result<AppLocalConfig, String> {
     let mut guard = state.lock().map_err(|_| "状态锁异常".to_string())?;
     guard.config.auto_lock_minutes = auto_lock_minutes;
@@ -770,8 +785,190 @@ fn update_settings(
     if !allowed_extension_ids.is_empty() {
         guard.config.allowed_extension_ids = allowed_extension_ids;
     }
+    if let Some(auto_check) = auto_check_updates {
+        guard.config.auto_check_updates = auto_check;
+    }
     guard.persist_config()?;
     Ok(guard.config.clone())
+}
+
+#[tauri::command]
+fn get_app_runtime_info() -> AppRuntimeInfo {
+    let os = std::env::consts::OS.to_string();
+    let arch = std::env::consts::ARCH.to_string();
+    AppRuntimeInfo {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        platform_label: platform_display_label(&os, &arch),
+        os,
+        arch,
+        releases_url: GITHUB_RELEASES_PAGE_URL.to_string(),
+        latest_release_api_url: GITHUB_LATEST_RELEASE_API.to_string(),
+    }
+}
+
+#[tauri::command]
+fn parse_release_update(raw_json: String) -> Result<UpdateCheckResult, String> {
+    parse_github_release_json(
+        &raw_json,
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
+    .map_err(map_err)
+}
+
+#[tauri::command]
+async fn check_for_updates_native() -> Result<UpdateCheckResult, String> {
+    let raw_json = tauri::async_runtime::spawn_blocking(|| {
+        fetch_text_via_system(GITHUB_LATEST_RELEASE_API, true)
+    })
+    .await
+    .map_err(|e| format!("后台更新检查任务异常: {e}"))??;
+
+    parse_github_release_json(
+        &raw_json,
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
+    .map_err(map_err)
+}
+
+#[tauri::command]
+fn skip_update_version(
+    state: State<'_, Arc<Mutex<DesktopState>>>,
+    version: Option<String>,
+) -> Result<AppLocalConfig, String> {
+    let mut guard = state.lock().map_err(|_| "状态锁异常".to_string())?;
+    guard.config.skipped_update_version = version
+        .map(|s| s.trim().trim_start_matches(['v', 'V']).to_string())
+        .filter(|s| !s.is_empty());
+    guard.persist_config()?;
+    Ok(guard.config.clone())
+}
+
+#[tauri::command]
+async fn download_and_launch_update(
+    app: AppHandle,
+    state: State<'_, Arc<Mutex<DesktopState>>>,
+    download_url: String,
+    asset_name: String,
+    checksum_url: Option<String>,
+) -> Result<DownloadedUpdateInfo, String> {
+    validate_update_download_url(&download_url).map_err(map_err)?;
+    let safe_name = sanitize_installer_filename(&asset_name).map_err(map_err)?;
+    let clean_checksum_url = match checksum_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(url) => {
+            validate_update_download_url(url).map_err(map_err)?;
+            Some(url.to_string())
+        }
+        None => None,
+    };
+
+    let download_dir = resolve_update_download_dir();
+    std::fs::create_dir_all(&download_dir)
+        .map_err(|e| format!("创建更新下载目录失败: {e}"))?;
+
+    let final_path = download_dir.join(&safe_name);
+    let part_path = download_dir.join(format!("{safe_name}.part"));
+
+    let url_clone = download_url.clone();
+    let safe_name_clone = safe_name.clone();
+    let part_clone = part_path.clone();
+    let final_clone = final_path.clone();
+
+    let (bytes_written, sha256, checksum_verified) =
+        tauri::async_runtime::spawn_blocking(move || -> Result<(u64, String, bool), String> {
+            download_file_via_system(&url_clone, &part_clone)?;
+            let meta = std::fs::metadata(&part_clone)
+                .map_err(|e| format!("读取已下载安装包大小失败: {e}"))?;
+            if meta.len() < 102_400 {
+                return Err(format!(
+                    "下载的安装包体积异常（仅 {} 字节），请改用浏览器从 Release 页面下载",
+                    meta.len()
+                ));
+            }
+
+            let actual_sha = compute_file_sha256(&part_clone).map_err(map_err)?;
+            let mut verified = false;
+            if let Some(sums_url) = clean_checksum_url {
+                if let Ok(sums_text) = fetch_text_via_system(&sums_url, false) {
+                    if let Some(expected_sha) =
+                        parse_sha256sums_for_file(&sums_text, &safe_name_clone)
+                    {
+                        if expected_sha != actual_sha {
+                            return Err(format!(
+                                "安装包 SHA-256 校验未通过（预期 {expected_sha}，实际 {actual_sha}），已阻止启动安装程序"
+                            ));
+                        }
+                        verified = true;
+                    }
+                }
+            }
+
+            if std::fs::rename(&part_clone, &final_clone).is_err() {
+                std::fs::copy(&part_clone, &final_clone)
+                    .map_err(|e| format!("保存安装包到目标位置失败: {e}"))?;
+                let _ = std::fs::remove_file(&part_clone);
+            }
+
+            Ok((meta.len(), actual_sha, verified))
+        })
+        .await
+        .map_err(|e| format!("后台下载任务异常: {e}"))??;
+
+    // 拉起安装程序前清零内存中可能已解锁的主密码
+    if let Ok(mut guard) = state.lock() {
+        if let Some(sess) = guard.session.as_mut() {
+            sess.lock_master();
+        }
+    }
+
+    let final_path_str = final_path.to_string_lossy().to_string();
+    let is_linux_or_archive = cfg!(target_os = "linux")
+        || safe_name.to_ascii_lowercase().ends_with(".zip")
+        || safe_name.to_ascii_lowercase().ends_with(".tar.gz");
+
+    let (launched, message) = if is_linux_or_archive {
+        let open_target = final_path
+            .parent()
+            .unwrap_or(&download_dir)
+            .to_string_lossy()
+            .to_string();
+        #[allow(deprecated)]
+        let _ = app.shell().open(&open_target, None);
+        let hint = if safe_name.to_ascii_lowercase().ends_with(".deb") {
+            format!("安装包已下载至 {final_path_str}，请在终端执行 sudo apt install \"{final_path_str}\" 完成升级。")
+        } else {
+            format!("更新包已下载至 {final_path_str}，已为您打开所在目录，请解压替换。")
+        };
+        (false, hint)
+    } else {
+        #[allow(deprecated)]
+        app.shell()
+            .open(&final_path_str, None)
+            .map_err(|e| format!("安装包已下载至 {final_path_str}，但自动拉起安装向导失败: {e}"))?;
+        let hint = if cfg!(target_os = "macos") {
+            format!("安装包已下载至 {final_path_str} 并已启动 macOS 安装向导，请按向导完成升级。")
+        } else {
+            format!("安装包已下载至 {final_path_str} 并已启动安装向导，请按提示完成更新。")
+        };
+        (true, hint)
+    };
+
+    Ok(DownloadedUpdateInfo {
+        file_path: final_path_str,
+        file_name: safe_name,
+        bytes_written,
+        sha256,
+        checksum_verified,
+        launched,
+        message,
+    })
 }
 
 #[tauri::command]
@@ -819,6 +1016,256 @@ fn open_external_url(app: AppHandle, web_addr: String) -> Result<(), String> {
     app.shell()
         .open(parsed.as_str(), None)
         .map_err(|e| format!("打开浏览器失败: {e}"))
+}
+
+fn resolve_update_download_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let p = PathBuf::from(profile).join("Downloads");
+            if p.exists() {
+                return p;
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let p = PathBuf::from(home).join("Downloads");
+            if p.exists() {
+                return p;
+            }
+        }
+    }
+    std::env::temp_dir().join("KeyVaultUpdates")
+}
+
+#[cfg(target_os = "windows")]
+fn configure_hidden_window(cmd: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_proxy_arg() -> Option<String> {
+    let has_env_proxy = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+        .iter()
+        .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()));
+    if has_env_proxy {
+        return None;
+    }
+    let out = std::process::Command::new("/usr/sbin/scutil")
+        .arg("--proxy")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    keyvault_core::parse_macos_scutil_proxy(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn fetch_text_via_system(url: &str, github_api_headers: bool) -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let script = if github_api_headers {
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; $resp = Invoke-WebRequest -Uri $env:KV_UPDATE_URL -Headers @{ Accept='application/vnd.github+json'; 'User-Agent'='KeyVault-Desktop' } -UseBasicParsing -TimeoutSec 20; [Console]::Out.Write($resp.Content)"
+        } else {
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; $resp = Invoke-WebRequest -Uri $env:KV_UPDATE_URL -Headers @{ 'User-Agent'='KeyVault-Desktop' } -UseBasicParsing -TimeoutSec 20; [Console]::Out.Write($resp.Content)"
+        };
+        let mut cmd = std::process::Command::new("powershell.exe");
+        configure_hidden_window(&mut cmd);
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env("KV_UPDATE_URL", url);
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                return String::from_utf8(out.stdout)
+                    .map_err(|e| format!("响应 UTF-8 解码失败: {e}"));
+            }
+        }
+
+        let mut curl_cmd = std::process::Command::new("curl.exe");
+        configure_hidden_window(&mut curl_cmd);
+        curl_cmd.args([
+            "-fsSL",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "30",
+            "-A",
+            "KeyVault-Desktop",
+        ]);
+        if github_api_headers {
+            curl_cmd.args(["-H", "Accept: application/vnd.github+json"]);
+        }
+        curl_cmd.arg(url);
+        let out = curl_cmd
+            .output()
+            .map_err(|e| format!("网络请求执行失败: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(format!("检查更新失败: {err}"));
+        }
+        return String::from_utf8(out.stdout).map_err(|e| format!("响应 UTF-8 解码失败: {e}"));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let curl_bin = if cfg!(target_os = "macos") {
+            "/usr/bin/curl"
+        } else {
+            "curl"
+        };
+        let mut cmd = std::process::Command::new(curl_bin);
+        cmd.args([
+            "-fsSL",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "30",
+            "-A",
+            "KeyVault-Desktop",
+        ]);
+        if github_api_headers {
+            cmd.args(["-H", "Accept: application/vnd.github+json"]);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(proxy) = detect_macos_proxy_arg() {
+            cmd.args(["--proxy", &proxy]);
+        }
+        cmd.arg(url);
+
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                return String::from_utf8(out.stdout)
+                    .map_err(|e| format!("响应 UTF-8 解码失败: {e}"));
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(format!("请求 GitHub 失败: {err}"));
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let out = std::process::Command::new("wget")
+                .args(["-qO-", "--timeout=20", "--user-agent=KeyVault-Desktop", url])
+                .output()
+                .map_err(|e| format!("未找到可用的 curl/wget 请求工具: {e}"))?;
+            if out.status.success() {
+                return String::from_utf8(out.stdout)
+                    .map_err(|e| format!("响应 UTF-8 解码失败: {e}"));
+            }
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(format!("请求 GitHub 失败: {err}"));
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        Err("请求 GitHub 更新信息失败，请检查网络或代理设置".to_string())
+    }
+}
+
+fn download_file_via_system(url: &str, dest_path: &Path) -> Result<(), String> {
+    let dest_str = dest_path.to_string_lossy().to_string();
+
+    #[cfg(target_os = "windows")]
+    {
+        let script = "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; $ProgressPreference = 'SilentlyContinue'; Invoke-WebRequest -Uri $env:KV_UPDATE_URL -OutFile $env:KV_UPDATE_OUT -Headers @{ 'User-Agent'='KeyVault-Desktop' } -UseBasicParsing -TimeoutSec 600";
+        let mut cmd = std::process::Command::new("powershell.exe");
+        configure_hidden_window(&mut cmd);
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env("KV_UPDATE_URL", url)
+            .env("KV_UPDATE_OUT", &dest_str);
+        if let Ok(out) = cmd.output() {
+            if out.status.success() && dest_path.exists() {
+                return Ok(());
+            }
+        }
+
+        let mut curl_cmd = std::process::Command::new("curl.exe");
+        configure_hidden_window(&mut curl_cmd);
+        curl_cmd.args([
+            "-fSL",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "600",
+            "-A",
+            "KeyVault-Desktop",
+            "-o",
+            &dest_str,
+            url,
+        ]);
+        let out = curl_cmd
+            .output()
+            .map_err(|e| format!("下载更新安装包失败: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(format!("下载更新安装包失败: {err}"));
+        }
+        return Ok(());
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let curl_bin = if cfg!(target_os = "macos") {
+            "/usr/bin/curl"
+        } else {
+            "curl"
+        };
+        let mut cmd = std::process::Command::new(curl_bin);
+        cmd.args([
+            "-fSL",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "600",
+            "-A",
+            "KeyVault-Desktop",
+            "-o",
+            &dest_str,
+        ]);
+        #[cfg(target_os = "macos")]
+        if let Some(proxy) = detect_macos_proxy_arg() {
+            cmd.args(["--proxy", &proxy]);
+        }
+        cmd.arg(url);
+
+        if let Ok(out) = cmd.output() {
+            if out.status.success() && dest_path.exists() {
+                return Ok(());
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(format!("下载更新安装包失败: {err}"));
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let out = std::process::Command::new("wget")
+                .args([
+                    "-q",
+                    "--timeout=30",
+                    "--user-agent=KeyVault-Desktop",
+                    "-O",
+                    &dest_str,
+                    url,
+                ])
+                .output()
+                .map_err(|e| format!("下载更新安装包失败: {e}"))?;
+            if out.status.success() && dest_path.exists() {
+                return Ok(());
+            }
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(format!("下载更新安装包失败: {err}"));
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        Err("下载更新安装包失败，请检查网络连接或使用浏览器手动下载".to_string())
+    }
 }
 
 fn nm_host_candidate_paths(current_exe: &Path) -> Vec<PathBuf> {
@@ -1018,6 +1465,11 @@ fn main() {
             import_json_file,
             export_json_file,
             update_settings,
+            get_app_runtime_info,
+            parse_release_update,
+            check_for_updates_native,
+            skip_update_version,
+            download_and_launch_update,
             bind_browser_extensions,
             open_external_url,
         ])

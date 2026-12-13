@@ -5,14 +5,17 @@ import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialo
 import {
   kvApi,
   type AppLocalConfig,
+  type AppRuntimeInfo,
   type BootstrapPayload,
   type DecodedTotpQr,
+  type DownloadedUpdateInfo,
   type HistoryEntry,
   type ItemMeta,
   type KnownVaultEntry,
   type LegacyUserEntry,
   type PasswordMode,
   type TotpCode,
+  type UpdateCheckResult,
   type VaultItemSummary,
 } from './api';
 
@@ -35,7 +38,18 @@ const appConfig = ref<AppLocalConfig>({
   clipboardClearSeconds: 30,
   minimizeToTray: true,
   allowedExtensionIds: [],
+  autoCheckUpdates: true,
+  skippedUpdateVersion: null,
 });
+
+const appRuntimeInfo = ref<AppRuntimeInfo | null>(null);
+const updateInfo = ref<UpdateCheckResult | null>(null);
+const checkingUpdate = ref(false);
+const showUpdateModal = ref(false);
+const downloadingUpdate = ref(false);
+const updateDownloadResult = ref<DownloadedUpdateInfo | null>(null);
+const updateError = ref('');
+let startupUpdateTimer: ReturnType<typeof setTimeout> | null = null;
 
 const items = ref<VaultItemSummary[]>([]);
 const historyList = ref<HistoryEntry[]>([]);
@@ -44,6 +58,7 @@ const searchQuery = ref('');
 
 const unlockMasterPwd = ref('');
 const unlockError = ref('');
+const onboardError = ref('');
 
 const revealedPassword = ref<string | null>(null);
 const activeTotp = ref<TotpCode | null>(null);
@@ -131,6 +146,7 @@ const settingsForm = reactive({
   clipboardClearSeconds: 30,
   minimizeToTray: true,
   extensionIdsText: '',
+  autoCheckUpdates: true,
 });
 
 const showChangeMasterModal = ref(false);
@@ -386,8 +402,27 @@ async function pickLegacyDbPath() {
   }
 }
 
+function selectOnboardTab(tab: OnboardTab) {
+  onboardTab.value = tab;
+  onboardError.value = '';
+}
+
+async function returnFromOnboarding() {
+  onboardError.value = '';
+  try {
+    const boot = await kvApi.bootstrap();
+    applyBootstrap(boot);
+    if (boot.stage === 'main') {
+      await refreshVaultData();
+    }
+  } catch (err) {
+    onboardError.value = String(err);
+  }
+}
+
 // --- 创建 / 绑定 / 迁移 / 解锁 ---
 async function submitCreateVault() {
+  onboardError.value = '';
   try {
     const boot = await kvApi.createNewVault(
       createForm.vaultPath,
@@ -401,11 +436,14 @@ async function submitCreateVault() {
     applyBootstrap(boot);
     if (boot.stage === 'main') await refreshVaultData();
   } catch (err) {
-    notify(String(err), 4000);
+    const msg = String(err);
+    onboardError.value = msg;
+    notify(msg, 4500);
   }
 }
 
 async function submitBindVault() {
+  onboardError.value = '';
   try {
     const boot = await kvApi.bindExistingVault(
       bindForm.vaultPath,
@@ -417,11 +455,14 @@ async function submitBindVault() {
     applyBootstrap(boot);
     if (boot.stage === 'main') await refreshVaultData();
   } catch (err) {
-    notify(String(err), 4000);
+    const msg = String(err);
+    onboardError.value = msg;
+    notify(msg, 4500);
   }
 }
 
 async function submitMigrateLegacy() {
+  onboardError.value = '';
   try {
     const [boot] = await kvApi.migrateLegacyDb({
       legacyPath: migrateForm.legacyPath,
@@ -437,7 +478,9 @@ async function submitMigrateLegacy() {
     applyBootstrap(boot);
     if (boot.stage === 'main') await refreshVaultData();
   } catch (err) {
-    notify(String(err), 4500);
+    const msg = String(err);
+    onboardError.value = msg;
+    notify(msg, 4500);
   }
 }
 
@@ -887,6 +930,7 @@ function openSettings() {
   settingsForm.clipboardClearSeconds = appConfig.value.clipboardClearSeconds;
   settingsForm.minimizeToTray = appConfig.value.minimizeToTray;
   settingsForm.extensionIdsText = appConfig.value.allowedExtensionIds.join('\n');
+  settingsForm.autoCheckUpdates = appConfig.value.autoCheckUpdates;
   showSettingsModal.value = true;
 }
 
@@ -901,9 +945,140 @@ async function submitSettings() {
       clipboardClearSeconds: Number(settingsForm.clipboardClearSeconds) || 0,
       minimizeToTray: settingsForm.minimizeToTray,
       allowedExtensionIds: ids,
+      autoCheckUpdates: settingsForm.autoCheckUpdates,
     });
     showSettingsModal.value = false;
     notify('安全设置已保存');
+  } catch (err) {
+    notify(String(err));
+  }
+}
+
+const hasActiveUpdateBanner = computed(() => {
+  if (!updateInfo.value?.hasUpdate) return false;
+  return updateInfo.value.latestVersion !== appConfig.value.skippedUpdateVersion;
+});
+
+function formatBytesToMb(bytes: number | null | undefined): string {
+  if (!bytes || bytes <= 0) return '未知大小';
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function openUpdateModal() {
+  updateError.value = '';
+  showUpdateModal.value = true;
+}
+
+async function checkForUpdates(options: { silent?: boolean; openModalIfAvailable?: boolean } = {}) {
+  const silent = Boolean(options.silent);
+  if (checkingUpdate.value) return;
+
+  checkingUpdate.value = true;
+  if (!silent) {
+    updateError.value = '';
+    updateDownloadResult.value = null;
+  }
+
+  try {
+    const runtime = appRuntimeInfo.value ?? (await kvApi.getAppRuntimeInfo());
+    appRuntimeInfo.value = runtime;
+
+    let result: UpdateCheckResult;
+    try {
+      const resp = await fetch(runtime.latestReleaseApiUrl, {
+        headers: { Accept: 'application/vnd.github+json' },
+      });
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status}`);
+      }
+      const rawJson = await resp.text();
+      result = await kvApi.parseReleaseUpdate(rawJson);
+    } catch {
+      result = await kvApi.checkForUpdatesNative();
+    }
+
+    updateInfo.value = result;
+
+    if (!silent) {
+      if (result.hasUpdate) {
+        showSettingsModal.value = false;
+        showUpdateModal.value = true;
+      } else {
+        notify(`当前已是最新版本 v${result.currentVersion}`);
+      }
+    } else if (
+      options.openModalIfAvailable &&
+      result.hasUpdate &&
+      result.latestVersion !== appConfig.value.skippedUpdateVersion
+    ) {
+      showUpdateModal.value = true;
+    }
+  } catch (err) {
+    if (!silent) {
+      const msg = `检查更新失败：${String(err)}`;
+      updateError.value = msg;
+      notify(msg, 4000);
+    }
+  } finally {
+    checkingUpdate.value = false;
+  }
+}
+
+async function handleDownloadAndInstallUpdate() {
+  if (!updateInfo.value?.assetDownloadUrl || !updateInfo.value?.assetName) {
+    return;
+  }
+  downloadingUpdate.value = true;
+  updateError.value = '';
+  updateDownloadResult.value = null;
+  try {
+    const res = await kvApi.downloadAndLaunchUpdate({
+      downloadUrl: updateInfo.value.assetDownloadUrl,
+      assetName: updateInfo.value.assetName,
+      checksumUrl: updateInfo.value.checksumAssetUrl,
+    });
+    updateDownloadResult.value = res;
+    notify(res.message, 5000);
+    // 后端在拉起安装程序前会清零主密码状态，同步刷新解锁态
+    const boot = await kvApi.bootstrap();
+    applyBootstrap(boot);
+  } catch (err) {
+    const msg = String(err);
+    updateError.value = msg;
+    notify(msg, 4500);
+  } finally {
+    downloadingUpdate.value = false;
+  }
+}
+
+async function handleSkipUpdateVersion() {
+  const target = updateInfo.value?.latestVersion;
+  if (!target) return;
+  try {
+    appConfig.value = await kvApi.skipUpdateVersion(target);
+    showUpdateModal.value = false;
+    notify(`已跳过 v${target} 的更新提醒（可在设置中恢复）`);
+  } catch (err) {
+    notify(String(err));
+  }
+}
+
+async function handleClearSkippedUpdate() {
+  try {
+    appConfig.value = await kvApi.skipUpdateVersion(null);
+    notify('已恢复新版本更新提醒');
+  } catch (err) {
+    notify(String(err));
+  }
+}
+
+async function openReleasePageInBrowser() {
+  const url =
+    updateInfo.value?.releaseUrl ||
+    appRuntimeInfo.value?.releasesUrl ||
+    'https://github.com/rshun/KeyVault/releases';
+  try {
+    await kvApi.openExternalUrl(url);
   } catch (err) {
     notify(String(err));
   }
@@ -982,6 +1157,11 @@ async function submitResetMaster() {
 onMounted(async () => {
   window.addEventListener('paste', handleWindowPasteForQr);
   try {
+    appRuntimeInfo.value = await kvApi.getAppRuntimeInfo();
+  } catch {
+    // 忽略非致命运行时元信息读取失败
+  }
+  try {
     const boot = await kvApi.bootstrap();
     applyBootstrap(boot);
     if (boot.stage === 'main') {
@@ -990,6 +1170,12 @@ onMounted(async () => {
   } catch (err) {
     stage.value = 'onboarding';
     notify(String(err));
+  }
+
+  if (appConfig.value.autoCheckUpdates) {
+    startupUpdateTimer = setTimeout(() => {
+      void checkForUpdates({ silent: true });
+    }, 1500);
   }
 
   unlistenFns.push(
@@ -1011,6 +1197,10 @@ onMounted(async () => {
 
 onUnmounted(() => {
   window.removeEventListener('paste', handleWindowPasteForQr);
+  if (startupUpdateTimer !== null) {
+    clearTimeout(startupUpdateTimer);
+    startupUpdateTimer = null;
+  }
   stopTotpRefresh();
   for (const fn of unlistenFns) fn();
 });
@@ -1019,199 +1209,317 @@ onUnmounted(() => {
 <template>
   <div v-if="toastText" class="kv-toast">{{ toastText }}</div>
 
+  <!-- 0. 启动初始化占位 -->
+  <div v-if="stage === 'loading'" class="kv-center-screen">
+    <div class="kv-card-modal" style="max-width: 420px; text-align: center">
+      <div
+        style="
+          width: 44px;
+          height: 44px;
+          border-radius: 12px;
+          background: var(--primary);
+          color: #fff;
+          margin: 0 auto 12px;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          font-weight: 700;
+          font-size: 16px;
+        "
+      >
+        KV
+      </div>
+      <h2 style="font-size: 17px; font-weight: 700">正在启动 KeyVault 2.0</h2>
+      <p style="font-size: 12px; color: var(--muted); margin-top: 6px; line-height: 1.5">
+        正在读取本地配置与系统密钥环（macOS 如弹出钥匙串授权请点“始终允许”）...
+      </p>
+    </div>
+  </div>
+
   <!-- 1. 首次使用 / 绑定或旧库迁移向导 -->
-  <div v-if="stage === 'onboarding'" class="kv-center-screen">
-    <div class="kv-card-modal">
-      <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 18px">
-        <div
-          style="
-            width: 40px;
-            height: 40px;
-            border-radius: 10px;
-            background: var(--primary);
-            color: #fff;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            font-weight: 700;
-          "
-        >
-          KV
-        </div>
-        <div>
-          <h2 style="font-size: 18px; font-weight: 700">欢迎使用 KeyVault 2.0</h2>
-          <p style="color: var(--muted); font-size: 12px">
-            单文件云盘同步保险库 · 系统密钥环托管 · 日常仅需输入 1 个主密码
-          </p>
-        </div>
+  <div v-else-if="stage === 'onboarding'" class="kv-center-screen">
+    <div v-if="hasActiveUpdateBanner && updateInfo" class="kv-update-banner">
+      <div style="font-size: 12px">
+        <strong>发现新版本 v{{ updateInfo.latestVersion }}</strong>
+        <span style="color: var(--muted); margin-left: 8px">
+          当前 v{{ updateInfo.currentVersion }} · {{ updateInfo.platformLabel }}
+        </span>
       </div>
-
-      <div class="kv-seg" style="width: 100%; margin-bottom: 18px">
-        <button
-          :class="{ active: onboardTab === 'create' }"
-          style="flex: 1"
-          @click="onboardTab = 'create'"
-        >
-          创建新保险库
-        </button>
-        <button
-          :class="{ active: onboardTab === 'bind' }"
-          style="flex: 1"
-          @click="onboardTab = 'bind'"
-        >
-          打开云盘已有库
-        </button>
-        <button
-          :class="{ active: onboardTab === 'migrate' }"
-          style="flex: 1"
-          @click="onboardTab = 'migrate'"
-        >
-          迁移旧版数据库
+      <div style="display: flex; gap: 8px">
+        <button type="button" class="kv-btn kv-btn-primary" @click="openUpdateModal">
+          查看并更新
         </button>
       </div>
+    </div>
+    <div class="kv-onboard-shell">
+      <aside class="kv-onboard-aside">
+        <div style="display: flex; flex-direction: column; gap: 16px">
+          <div style="display: flex; align-items: center; gap: 12px">
+            <div
+              style="
+                width: 42px;
+                height: 42px;
+                border-radius: 11px;
+                background: var(--primary);
+                color: #fff;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                font-weight: 700;
+                font-size: 15px;
+                flex-shrink: 0;
+              "
+            >
+              KV
+            </div>
+            <div>
+              <h2 style="font-size: 18px; font-weight: 700">KeyVault 2.0</h2>
+              <p style="color: var(--muted); font-size: 12px; margin-top: 2px">
+                单文件云盘同步保险库 · 跨端一致体验
+              </p>
+            </div>
+          </div>
 
-      <form
-        v-if="onboardTab === 'create'"
-        style="display: flex; flex-direction: column; gap: 12px"
-        @submit.prevent="submitCreateVault"
-      >
-        <div>
-          <label style="font-size: 12px; color: var(--muted)">云盘保存路径 (.keyvault.db)</label>
-          <div style="display: flex; gap: 8px; margin-top: 4px">
-            <input
-              v-model="createForm.vaultPath"
-              class="kv-input"
-              placeholder="选择云盘同步目录路径..."
-              required
-            />
-            <button type="button" class="kv-btn" @click="pickSaveVaultPath('create')">浏览</button>
+          <div style="display: flex; flex-direction: column; gap: 10px">
+            <div class="kv-onboard-guide-item">
+              <div class="kv-onboard-guide-title">1. 保险库密钥（原配置文件密码）</div>
+              <div class="kv-onboard-guide-desc">
+                用于加密云盘 `.keyvault.db` 站点列表；新设备首次绑定输入 1 次，自动加密托管至本机系统密钥环。
+              </div>
+            </div>
+            <div class="kv-onboard-guide-item">
+              <div class="kv-onboard-guide-title">2. 主密码（Master Password）</div>
+              <div class="kv-onboard-guide-desc">
+                绑定完成后日常解锁唯一需要输入的密码，纯内存态计算各站密码、永不落盘。
+              </div>
+            </div>
+            <div class="kv-onboard-guide-item">
+              <div class="kv-onboard-guide-title">3. 单文件云盘跨端同步</div>
+              <div class="kv-onboard-guide-desc">
+                Windows / macOS / Linux 直接在「打开云盘已有库」绑定同一个 `.keyvault.db` 文件即可同步使用。
+              </div>
+            </div>
           </div>
         </div>
-        <div>
-          <label style="font-size: 12px; color: var(--muted)">显示名称</label>
-          <input v-model="createForm.name" class="kv-input" style="margin-top: 4px" required />
-        </div>
-        <div>
-          <label style="font-size: 12px; color: var(--muted)">
-            保险库密钥（自动加密托管至本机系统密钥环，日常免输）
-          </label>
-          <input
-            v-model="createForm.vaultSecret"
-            type="password"
-            class="kv-input"
-            style="margin-top: 4px"
-            placeholder="用于加密云盘数据库站点列表"
-            required
-          />
-        </div>
-        <div>
-          <label style="font-size: 12px; color: var(--muted)">
-            主密码 Master Password（永不落盘，实时计算各站密码）
-          </label>
-          <input
-            v-model="createForm.masterPassword"
-            type="password"
-            class="kv-input"
-            style="margin-top: 4px"
-            placeholder="日常解锁唯一需要输入的密码"
-            required
-          />
-        </div>
-        <button type="submit" class="kv-btn kv-btn-primary" style="padding: 10px; margin-top: 4px">
-          创建并进入保险库
-        </button>
-      </form>
 
-      <form
-        v-else-if="onboardTab === 'bind'"
-        style="display: flex; flex-direction: column; gap: 12px"
-        @submit.prevent="submitBindVault"
-      >
-        <div>
-          <label style="font-size: 12px; color: var(--muted)">选择云盘中的 .keyvault.db 文件</label>
-          <div style="display: flex; gap: 8px; margin-top: 4px">
-            <input v-model="bindForm.vaultPath" class="kv-input" required />
-            <button type="button" class="kv-btn" @click="pickOpenVaultPath">浏览</button>
-          </div>
+        <div style="font-size: 11px; color: var(--muted); line-height: 1.5">
+          AES-256-GCM · Argon2id · 本地离线加密
         </div>
-        <div>
-          <label style="font-size: 12px; color: var(--muted)">
-            该库的保险库密钥（仅首次在新电脑绑定时输入 1 次，存入系统密钥环）
-          </label>
-          <input
-            v-model="bindForm.vaultSecret"
-            type="password"
-            class="kv-input"
-            style="margin-top: 4px"
-            placeholder="若本机密钥环已存有可留空"
-          />
-        </div>
-        <button type="submit" class="kv-btn kv-btn-primary" style="padding: 10px; margin-top: 4px">
-          绑定此保险库
-        </button>
-      </form>
+      </aside>
 
-      <form
-        v-else
-        style="display: flex; flex-direction: column; gap: 11px"
-        @submit.prevent="submitMigrateLegacy"
-      >
-        <div>
-          <label style="font-size: 12px; color: var(--muted)">
-            旧版 users.db 或旧版个人库 .db（全程只读，绝不修改原文件）
-          </label>
-          <div style="display: flex; gap: 8px; margin-top: 4px">
-            <input v-model="migrateForm.legacyPath" class="kv-input" required />
-            <button type="button" class="kv-btn" @click="pickLegacyDbPath">选择旧库</button>
-          </div>
-        </div>
-        <div v-if="migrateForm.legacyUsers.length > 0">
-          <label style="font-size: 12px; color: var(--muted)">选择要迁移的旧版用户名</label>
-          <select v-model="migrateForm.username" class="kv-input" style="margin-top: 4px">
-            <option v-for="u in migrateForm.legacyUsers" :key="u.id" :value="u.username">
-              {{ u.username }} ({{ u.dbPath }})
-            </option>
-          </select>
-        </div>
-        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px">
+      <div class="kv-onboard-main">
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px">
           <div>
-            <label style="font-size: 12px; color: var(--muted)">原配置文件密码</label>
+            <h3 style="font-size: 16px; font-weight: 700">选择保险库接入方式</h3>
+            <p style="font-size: 12px; color: var(--muted); margin-top: 2px">
+              创建全新保险库、绑定云盘已有库，或无损迁移旧版数据库
+            </p>
+          </div>
+          <button
+            v-if="activeVault"
+            type="button"
+            class="kv-btn"
+            @click="returnFromOnboarding"
+          >
+            ← 返回
+          </button>
+        </div>
+
+        <div class="kv-seg" style="width: 100%">
+          <button
+            type="button"
+            :class="{ active: onboardTab === 'create' }"
+            style="flex: 1"
+            @click="selectOnboardTab('create')"
+          >
+            创建新保险库
+          </button>
+          <button
+            type="button"
+            :class="{ active: onboardTab === 'bind' }"
+            style="flex: 1"
+            @click="selectOnboardTab('bind')"
+          >
+            打开云盘已有库
+          </button>
+          <button
+            type="button"
+            :class="{ active: onboardTab === 'migrate' }"
+            style="flex: 1"
+            @click="selectOnboardTab('migrate')"
+          >
+            迁移旧版数据库
+          </button>
+        </div>
+
+        <div v-if="onboardError" class="kv-alert-error">
+          {{ onboardError }}
+        </div>
+
+        <form
+          v-if="onboardTab === 'create'"
+          style="display: flex; flex-direction: column; gap: 12px"
+          @submit.prevent="submitCreateVault"
+        >
+          <div>
+            <label style="font-size: 12px; color: var(--muted)">云盘保存路径 (.keyvault.db)</label>
+            <div class="kv-input-row">
+              <input
+                v-model="createForm.vaultPath"
+                class="kv-input"
+                placeholder="选择云盘同步目录路径..."
+                required
+              />
+              <button type="button" class="kv-btn" @click="pickSaveVaultPath('create')">浏览</button>
+            </div>
+          </div>
+          <div>
+            <label style="font-size: 12px; color: var(--muted)">显示名称</label>
+            <input v-model="createForm.name" class="kv-input" style="margin-top: 4px" required />
+          </div>
+          <div>
+            <label style="font-size: 12px; color: var(--muted)">
+              保险库密钥（自动加密托管至本机系统密钥环，日常免输）
+            </label>
             <input
-              v-model="migrateForm.legacyConfigPassword"
+              v-model="createForm.vaultSecret"
               type="password"
               class="kv-input"
               style="margin-top: 4px"
+              placeholder="用于加密云盘数据库站点列表"
               required
             />
           </div>
           <div>
-            <label style="font-size: 12px; color: var(--muted)">原主密码（保持各站密码不变）</label>
+            <label style="font-size: 12px; color: var(--muted)">
+              主密码 Master Password（永不落盘，实时计算各站密码）
+            </label>
             <input
-              v-model="migrateForm.masterPassword"
+              v-model="createForm.masterPassword"
               type="password"
               class="kv-input"
               style="margin-top: 4px"
+              placeholder="日常解锁唯一需要输入的密码"
               required
             />
           </div>
-        </div>
-        <div>
-          <label style="font-size: 12px; color: var(--muted)">迁移生成的新单文件库保存路径</label>
-          <div style="display: flex; gap: 8px; margin-top: 4px">
-            <input v-model="migrateForm.targetVaultPath" class="kv-input" required />
-            <button type="button" class="kv-btn" @click="pickSaveVaultPath('migrate')">浏览</button>
+          <button type="submit" class="kv-btn kv-btn-primary" style="padding: 10px; margin-top: 4px">
+            创建并进入保险库
+          </button>
+        </form>
+
+        <form
+          v-else-if="onboardTab === 'bind'"
+          style="display: flex; flex-direction: column; gap: 12px"
+          @submit.prevent="submitBindVault"
+        >
+          <div>
+            <label style="font-size: 12px; color: var(--muted)">选择云盘中的 .keyvault.db 文件</label>
+            <div class="kv-input-row">
+              <input
+                v-model="bindForm.vaultPath"
+                class="kv-input kv-mono"
+                placeholder="选择同步目录中的 *.keyvault.db..."
+                required
+              />
+              <button type="button" class="kv-btn" @click="pickOpenVaultPath">浏览</button>
+            </div>
           </div>
-        </div>
-        <button type="submit" class="kv-btn kv-btn-primary" style="padding: 10px; margin-top: 4px">
-          一键平滑升级并托管至系统密钥环
-        </button>
-      </form>
+          <div>
+            <label style="font-size: 12px; color: var(--muted)">
+              该库的保险库密钥（旧版升级库请填「原配置文件密码」，非主密码；新设备仅首次绑定输入 1 次）
+            </label>
+            <input
+              v-model="bindForm.vaultSecret"
+              type="password"
+              class="kv-input"
+              style="margin-top: 4px"
+              placeholder="输入保险库密钥 / 原配置文件密码（若本机密钥环已存有可留空）"
+            />
+            <div style="font-size: 11px; color: var(--muted); margin-top: 5px">
+              绑定成功后，下一步才会要求输入日常解锁用的「主密码」。
+            </div>
+          </div>
+          <button type="submit" class="kv-btn kv-btn-primary" style="padding: 10px; margin-top: 4px">
+            绑定此保险库
+          </button>
+        </form>
+
+        <form
+          v-else
+          style="display: flex; flex-direction: column; gap: 11px"
+          @submit.prevent="submitMigrateLegacy"
+        >
+          <div>
+            <label style="font-size: 12px; color: var(--muted)">
+              旧版 users.db 或旧版个人库 .db（全程只读，绝不修改原文件）
+            </label>
+            <div class="kv-input-row">
+              <input v-model="migrateForm.legacyPath" class="kv-input kv-mono" required />
+              <button type="button" class="kv-btn" @click="pickLegacyDbPath">选择旧库</button>
+            </div>
+          </div>
+          <div v-if="migrateForm.legacyUsers.length > 0">
+            <label style="font-size: 12px; color: var(--muted)">选择要迁移的旧版用户名</label>
+            <select v-model="migrateForm.username" class="kv-input" style="margin-top: 4px">
+              <option v-for="u in migrateForm.legacyUsers" :key="u.id" :value="u.username">
+                {{ u.username }} ({{ u.dbPath }})
+              </option>
+            </select>
+          </div>
+          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px">
+            <div>
+              <label style="font-size: 12px; color: var(--muted)">原配置文件密码（将成为新库保险库密钥）</label>
+              <input
+                v-model="migrateForm.legacyConfigPassword"
+                type="password"
+                class="kv-input"
+                style="margin-top: 4px"
+                required
+              />
+            </div>
+            <div>
+              <label style="font-size: 12px; color: var(--muted)">原主密码（保持各站密码不变）</label>
+              <input
+                v-model="migrateForm.masterPassword"
+                type="password"
+                class="kv-input"
+                style="margin-top: 4px"
+                required
+              />
+            </div>
+          </div>
+          <div>
+            <label style="font-size: 12px; color: var(--muted)">迁移生成的新单文件库保存路径</label>
+            <div class="kv-input-row">
+              <input v-model="migrateForm.targetVaultPath" class="kv-input kv-mono" required />
+              <button type="button" class="kv-btn" @click="pickSaveVaultPath('migrate')">浏览</button>
+            </div>
+          </div>
+          <button type="submit" class="kv-btn kv-btn-primary" style="padding: 10px; margin-top: 4px">
+            一键平滑升级并托管至系统密钥环
+          </button>
+        </form>
+      </div>
     </div>
   </div>
 
   <!-- 2. 日常极简「单主密码」解锁页 -->
   <div v-else-if="stage === 'unlock'" class="kv-center-screen">
-    <div class="kv-card-modal" style="max-width: 430px">
+    <div
+      v-if="hasActiveUpdateBanner && updateInfo"
+      class="kv-update-banner"
+      style="max-width: 440px"
+    >
+      <div style="font-size: 12px">
+        <strong>发现新版本 v{{ updateInfo.latestVersion }}</strong>
+        <span style="color: var(--muted); margin-left: 6px">当前 v{{ updateInfo.currentVersion }}</span>
+      </div>
+      <button type="button" class="kv-btn kv-btn-primary" @click="openUpdateModal">
+        查看更新
+      </button>
+    </div>
+    <div class="kv-card-modal" style="max-width: 440px">
       <div style="text-align: center; margin-bottom: 20px">
         <div
           style="
@@ -1270,16 +1578,7 @@ onUnmounted(() => {
       </div>
 
       <form style="display: flex; flex-direction: column; gap: 12px" @submit.prevent="submitUnlock">
-        <div
-          v-if="unlockError"
-          style="
-            padding: 9px 11px;
-            border-radius: 8px;
-            background: rgba(217, 45, 32, 0.12);
-            color: var(--danger);
-            font-size: 12px;
-          "
-        >
+        <div v-if="unlockError" class="kv-alert-error">
           {{ unlockError }}
         </div>
         <div>
@@ -1330,6 +1629,14 @@ onUnmounted(() => {
             高密度表格视图
           </button>
         </div>
+        <button
+          v-if="hasActiveUpdateBanner && updateInfo"
+          class="kv-btn kv-btn-update"
+          type="button"
+          @click="openUpdateModal"
+        >
+          ⬆ 新版本 v{{ updateInfo.latestVersion }}
+        </button>
         <button class="kv-btn kv-btn-primary" type="button" @click="openCreateItemModal">
           + 新建记录
         </button>
@@ -2351,6 +2658,51 @@ onUnmounted(() => {
           <span>点击窗口关闭按钮时最小化到系统托盘常驻（保障浏览器秒级联动）</span>
         </label>
 
+        <label style="display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer">
+          <input v-model="settingsForm.autoCheckUpdates" type="checkbox" />
+          <span>启动时自动检查更新（GitHub Releases）</span>
+        </label>
+
+        <div
+          style="
+            padding: 11px 12px;
+            border-radius: 10px;
+            background: var(--bg);
+            border: 1px solid var(--border);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+          "
+        >
+          <div style="font-size: 12px; min-width: 0">
+            <div style="font-weight: 600">
+              🔄 软件更新（当前 v{{ appRuntimeInfo?.version || '2.3.0' }}）
+            </div>
+            <div style="color: var(--muted); font-size: 11px; margin-top: 2px">
+              {{ appRuntimeInfo?.platformLabel || '桌面端' }}
+              <template v-if="appConfig.skippedUpdateVersion">
+                · 已跳过 v{{ appConfig.skippedUpdateVersion }}
+                <a
+                  href="#"
+                  style="color: var(--primary); margin-left: 4px"
+                  @click.prevent="handleClearSkippedUpdate"
+                >
+                  恢复提醒
+                </a>
+              </template>
+            </div>
+          </div>
+          <button
+            type="button"
+            class="kv-btn"
+            :disabled="checkingUpdate"
+            @click="checkForUpdates({ silent: false })"
+          >
+            {{ checkingUpdate ? '检查中...' : '检查更新' }}
+          </button>
+        </div>
+
         <div>
           <label style="font-size: 12px; color: var(--muted)">
             允许连接的 Chrome / Edge 扩展 ID（每行一个，已内置默认自用扩展 ID）
@@ -2391,6 +2743,90 @@ onUnmounted(() => {
           <button type="submit" class="kv-btn kv-btn-primary">保存设置</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- 软件更新弹窗 -->
+  <div v-if="showUpdateModal && updateInfo" class="kv-overlay" @click.self="showUpdateModal = false">
+    <div class="kv-card-modal" style="max-width: 540px">
+      <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px">
+        <div>
+          <h3 style="font-size: 16px; font-weight: 700">发现新版本 {{ updateInfo.releaseName }}</h3>
+          <p style="font-size: 12px; color: var(--muted); margin-top: 3px">
+            当前版本 <span class="kv-mono">v{{ updateInfo.currentVersion }}</span> → 最新版本
+            <span class="kv-mono" style="color: var(--primary); font-weight: 700">
+              v{{ updateInfo.latestVersion }}
+            </span>
+            · {{ updateInfo.platformLabel }}
+          </p>
+        </div>
+        <span v-if="updateInfo.publishedAt" class="kv-badge kv-mono">
+          {{ updateInfo.publishedAt.slice(0, 10) }}
+        </span>
+      </div>
+
+      <div
+        v-if="updateInfo.assetName"
+        style="
+          padding: 9px 11px;
+          border-radius: 9px;
+          background: var(--bg);
+          border: 1px solid var(--border);
+          font-size: 12px;
+          margin-bottom: 10px;
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+        "
+      >
+        <span class="kv-mono" style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
+          📦 {{ updateInfo.assetName }}
+        </span>
+        <span class="kv-badge kv-mono">{{ formatBytesToMb(updateInfo.assetSize) }}</span>
+      </div>
+
+      <div v-if="updateError" class="kv-alert-error" style="margin-bottom: 10px">
+        {{ updateError }}
+      </div>
+
+      <div v-if="updateDownloadResult" class="kv-alert-success" style="margin-bottom: 10px">
+        <div>{{ updateDownloadResult.message }}</div>
+        <div class="kv-mono" style="font-size: 11px; margin-top: 4px; word-break: break-all">
+          SHA-256: {{ updateDownloadResult.sha256 }}
+          {{ updateDownloadResult.checksumVerified ? '（✓ 已通过 SHA256SUMS 校验）' : '' }}
+        </div>
+      </div>
+
+      <div style="margin-bottom: 12px">
+        <div style="font-size: 12px; color: var(--muted); margin-bottom: 5px">更新说明</div>
+        <pre class="kv-release-notes">{{ updateInfo.releaseNotes || '暂无详细更新日志，可点击下方在浏览器中查看 Release 详情。' }}</pre>
+      </div>
+
+      <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap">
+        <div style="display: flex; gap: 8px">
+          <button type="button" class="kv-btn" :disabled="downloadingUpdate" @click="handleSkipUpdateVersion">
+            跳过此版本
+          </button>
+          <button type="button" class="kv-btn" :disabled="downloadingUpdate" @click="openReleasePageInBrowser">
+            🌐 浏览器打开
+          </button>
+        </div>
+        <div style="display: flex; gap: 8px">
+          <button type="button" class="kv-btn" :disabled="downloadingUpdate" @click="showUpdateModal = false">
+            稍后提醒
+          </button>
+          <button
+            v-if="updateInfo.assetDownloadUrl && updateInfo.assetName"
+            type="button"
+            class="kv-btn kv-btn-primary"
+            :disabled="downloadingUpdate"
+            @click="handleDownloadAndInstallUpdate"
+          >
+            {{ downloadingUpdate ? '正在下载并校验...' : '⬇️ 一键下载并安装' }}
+          </button>
+        </div>
+      </div>
     </div>
   </div>
 
